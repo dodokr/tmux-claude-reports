@@ -1,8 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "claude-reports: one tab per report",
-  "version": "1.0",
-  "description": "When a claude-reports page opens in a new tab and another tab already shows it, switch to that tab instead.",
-  "host_permissions": ["http://127.0.0.1:47823/*", "http://localhost:47823/*"],
-  "background": { "service_worker": "background.js" }
+  "name": "claude-reports: one tab per report and per live preview",
+  "version": "1.1",
+  "description": "Opening a claude-reports page or a live-preview.nvim preview that is already open switches to the existing tab instead of adding a duplicate.",
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost:47823/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
 }

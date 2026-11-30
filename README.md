@@ -136,9 +136,16 @@ Optional. Without it, every open makes a new tab.
 1. Open `chrome://extensions` and switch on **Developer mode** (top right).
 2. Click **Load unpacked** and pick the `chrome-extension/` folder of this repo.
 
-It only has access to `http://127.0.0.1:47823/*`, so Chrome shows it the URLs of report tabs
-and no others. It makes no network requests. If you change the port, change it in
-`manifest.json` and `background.js` too.
+It also keeps one tab per [live-preview.nvim](https://github.com/brianhuster/live-preview.nvim)
+preview, if your nvim config answers `GET /__lp/ping` with `live-preview.nvim` on the preview
+server. Each nvim previews on its own port, so a tab opened from outside Chrome (no opener) for
+an origin that another tab already shows closes, and the old tab goes to the requested file.
+Tabs opened from a page (ctrl/middle-click on a link) are never touched.
+
+It has access to `http://127.0.0.1/*` (all local ports, because preview ports are random), so
+Chrome shows it the URLs of tabs on 127.0.0.1 and no other site. Its only network request is
+that ping, sent to a 127.0.0.1 port when a new tab opens there and another tab already shows
+it. If you change the report port, change it in `background.js` too.
 
 ## Keys
 

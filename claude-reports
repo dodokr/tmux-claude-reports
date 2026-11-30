@@ -10,6 +10,9 @@
     claude-reports open-pane PANE
                                 open the report of the Claude session in a tmux pane
                                 (bind e run-shell -b "claude-reports open-pane '#{pane_id}'")
+    claude-reports focus-pane PANE
+                                show a tmux pane in the latest client and raise its Konsole
+                                window and tab (for other tools, e.g. a live-preview button)
     claude-reports resume ID    go to the session: jump to its pane, or resume it in tmux
     claude-reports toggle ID    mark read / unread
     claude-reports delete ID    delete a report
@@ -1819,6 +1822,10 @@ def main(argv):
         count("--tmux" in args)
     elif cmd == "open-pane" and len(args) == 1:
         open_pane(args[0])
+    elif cmd == "focus-pane" and len(args) == 1:
+        ok, msg = focus_pane(args[0])
+        if not ok:
+            sys.exit(msg)
     elif cmd == "keys-toggle":
         keys_toggle()
     elif cmd == "serve":
