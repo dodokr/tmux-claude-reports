@@ -176,16 +176,54 @@ it. If you change the report port, change it in `background.js` too.
 | `CLAUDE_REPORTS_IDLE` | `1800` | seconds without requests before the server exits |
 | `CLAUDE_REPORTS_CONFIG` | `$XDG_CONFIG_HOME/claude-reports` | where avatar pictures are |
 | `CLAUDE_REPORTS_RESUME` | `$CLAUDE_SESSIONS_RESUME`, else `claude --resume {id}` | used without claude-sessions |
+| `CLAUDE_REPORTS_AGY_RESUME` | `$AGY_RESUME`, else tmux option `@agy-resume-command`, else `agy --conversation {id}` | resumes a closed AGY session |
 
 **Avatars:** put `avatar-you.jpg` and `avatar-claude.jpg` (or `.png`, `.webp`, `.gif`, up to
 256 KB; about 96×96 px is plenty) in `~/.config/claude-reports/` to show them next to your
-prompts and Claude's replies instead of the icons. They are embedded in the page.
+prompts and Claude's replies instead of the icons. `avatar-agy.*` is used for AGY's replies.
+They are embedded in the page.
 
 The page title is unique (`<title> · claude-report <id>`), so a `CLAUDE_REPORTS_FOCUS` script can
 find the exact browser window showing the report and raise it.
 
 `claude -p` and SDK runs get a report only when they run inside tmux, so scripts that call
 Claude in the background don't flood the list.
+
+## AGY (Antigravity CLI)
+
+AGY (Google's Antigravity CLI) sessions get reports too: the same list, preview, page and
+buttons, marked `agy` in the list and with an AGY badge on the page. Add the hooks to
+`~/.gemini/config/hooks.json`:
+
+```json
+{
+  "claude-reports": {
+    "SessionStart": [{ "type": "command", "command": "claude-reports agy-hook", "timeout": 10 }],
+    "PreInvocation": [{ "type": "command", "command": "claude-reports agy-hook", "timeout": 10 }],
+    "Stop": [{ "type": "command", "command": "claude-reports agy-hook", "timeout": 10 }]
+  }
+}
+```
+
+The report comes from AGY's transcript (`brain/<id>/.system_generated/logs/transcript_full.jsonl`)
+and the title from its `conversation_summaries.db`. claude-tasks only follows Claude, so
+claude-reports records which pane runs which AGY session itself, in `$CLAUDE_REPORTS_DIR/panes/`,
+the same way: Go to pane, Kill and the working state work as for Claude.
+
+Differences from Claude:
+
+- A message you send while AGY works waits and starts its own turn. One you send right away
+  (alt+m) lands mid-turn and shows under "Sent while AGY was working", as for Claude.
+- AGY has no hook for permission prompts, so "Waiting for you" never shows.
+- Cancelling a turn (Esc) runs no hook: the session shows as working until your next message.
+- `agy -p` runs get no report and don't touch the pane state (they would otherwise take over
+  the pane of the Claude session that ran them).
+
+To resume closed AGY sessions with other flags, set the command where the server can see it:
+
+```tmux
+set -g @agy-resume-command 'agy --conversation {id} --dangerously-skip-permissions'
+```
 
 ## Safety
 

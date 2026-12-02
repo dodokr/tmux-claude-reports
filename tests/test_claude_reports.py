@@ -192,6 +192,33 @@ class Parse(Env):
         s = cr.parse(self.transcript([rec("user", raw, isMeta=True, origin={"kind": "peer"})]))
         self.assertEqual(s["prompts"], ["Message from session api-work:\n\nThe migration is done."])
 
+    def test_reply_before_a_background_task_finished_is_kept(self):
+        # How Claude Code records it: an attachment (older versions: a user record).
+        notify = {"type": "attachment", "timestamp": "2026-11-20T10:02:00.000Z",
+                  "attachment": {"type": "queued_command", "commandMode": "task-notification",
+                                 "prompt": "<task-notification>\n<task-id>a1</task-id>\n</task-notification>",
+                                 "origin": {"kind": "task-notification"}}}
+        mid_turn = dict(notify)  # arrives while Claude works: nothing to keep yet
+        records = [
+            prompt("run the build in the background"),
+            tool("Bash", command="make &"),
+            result(),
+            mid_turn,
+            say("The build is running; I'll report when it's done."),
+            notify,
+            tool("Bash", command="tail build.log"),
+            result(),
+            say("The build passed."),
+        ]
+        s = cr.parse(self.transcript(records))
+        self.assertEqual(cr.answer(s)[0], "The build is running; I'll report when it's done."
+                         + cr.TASK_DONE + "The build passed.")
+        # and after your next prompt, as an earlier turn
+        old = rec("user", "<task-notification>x</task-notification>", origin={"kind": "task-notification"})
+        s = cr.parse(self.transcript(records[:5] + [old] + records[6:] + [prompt("thanks"), say("np")]))
+        self.assertEqual(s["replies"][0], "The build is running; I'll report when it's done."
+                         + cr.TASK_DONE + "The build passed.")
+
     def test_noise_is_not_a_prompt(self):
         s = cr.parse(self.transcript([
             prompt("<command-name>/effort</command-name><command-args></command-args>"),
@@ -518,7 +545,7 @@ class Commands(Env):
     def test_open_pane_without_session_or_report_says_so(self):
         r = self.run_cr("open-pane", "%9")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("display-message claude-reports: no Claude session in this pane", self.calls())
+        self.assertIn("display-message claude-reports: no Claude or AGY session in this pane", self.calls())
         self.mark_open("cccc", pane="9")  # a session that hasn't finished a reply yet
         self.run_cr("open-pane", "%9")
         self.assertIn("no report yet", self.calls())
@@ -541,6 +568,105 @@ class Commands(Env):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"tmux new-window -P -F #{{pane_id}} -c {self.tmp / 'proj'}", self.calls())
         self.assertIn("send-keys -t  -l cc --resume aaaa", self.calls())
+
+
+def step(i, kind, content="", source="MODEL", status="DONE", **extra):
+    return {"step_index": i, "source": source, "type": kind, "status": status,
+            "created_at": f"2026-11-30T15:{i:02d}:00Z", "content": content, **extra}
+
+
+def ask(i, text):
+    return step(i, "USER_INPUT", f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                "The current local time is: now.\n</ADDITIONAL_METADATA>", source="USER_EXPLICIT")
+
+
+def answer(i, text="", calls=None):
+    return step(i, "PLANNER_RESPONSE", text, **({"tool_calls": calls} if calls else {}))
+
+
+AGY_SID = "9c5ad8c1-65eb-45db-8694-771b503ca7ec"
+
+
+class Agy(Env):
+    def agy(self, steps, event="Stop", **payload):
+        t = self.tmp / "transcript_full.jsonl"
+        t.write_text("".join(json.dumps(r) + "\n" for r in steps))
+        payload = {"conversationId": AGY_SID, "cwd": str(self.tmp), "hookEventName": event,
+                   "transcriptPath": str(t), "terminationReason": "NO_TOOL_CALL", "fullyIdle": True,
+                   **payload}
+        return self.run_cr("agy-hook", stdin=json.dumps(payload))
+
+    def test_parse_turns_files_and_messages_sent_mid_turn(self):
+        t = self.tmp / "t.jsonl"
+        t.write_text("".join(json.dumps(r) + "\n" for r in [
+            ask(0, "first"), answer(1, "one"),
+            ask(2, "edit it"),
+            answer(3, "Editing.", [{"name": "write_file", "args": {"Path": "/p/a.txt", "Content": "x"}}]),
+            step(4, "GENERIC", "ok"),
+            ask(5, "also b"),  # sent right away (alt+m): right after a tool step
+            answer(6, "", [{"name": "edit_file", "args": {"Path": '"/p/b.txt"'}}]),
+            step(7, "GENERIC", "ok"),
+            answer(8, "done both"),
+            ask(9, "cancel me"),
+            answer(10, "", [{"name": "run_command", "args": {}}]),
+            # step 11 (the cancelled tool) is never written
+            ask(12, "after cancel"), answer(13, "pear"),
+        ]))
+        s = cr.parse_agy(t)
+        self.assertEqual(s["prompts"], ["first", "edit it\n\n↳ Sent while AGY was working:\n\nalso b",
+                                        "cancel me", "after cancel"])
+        self.assertEqual(s["replies"], ["one", "done both", ""])
+        self.assertEqual(s["final"], ["pear"])
+        self.assertEqual(list(s["files"]), ["/p/a.txt", "/p/b.txt"])
+
+    def test_background_task_reply_joins_the_turn(self):
+        t = self.tmp / "t.jsonl"
+        t.write_text("".join(json.dumps(r) + "\n" for r in [
+            ask(0, "run it"), answer(1, "", [{"name": "run_command", "args": {}}]),
+            step(2, "GENERIC", "Tool is running as a background task with task id: c/task-2\n",
+                 status="RUNNING"),
+            answer(3, "Started in the background."),
+            step(4, "SYSTEM_MESSAGE", "<SYSTEM_MESSAGE>task c/task-2 finished</SYSTEM_MESSAGE>", source="SYSTEM"),
+            answer(5, "Checking.", [{"name": "run_command", "args": {}}]),
+            step(6, "GENERIC", "ok"),
+            answer(7, "It printed done."),
+        ]))
+        s = cr.parse_agy(t)
+        self.assertEqual(cr.answer(s)[0],
+                         "Started in the background." + cr.TASK_DONE + "It printed done.")
+        self.assertEqual(s["running_tasks"], set())
+
+    def test_stop_writes_an_agy_report_and_pane_state(self):
+        r = self.agy([ask(0, "hello"), answer(1, "hi there")])
+        self.assertEqual(r.stdout.strip(), "{}")
+        m = self.meta(AGY_SID)
+        self.assertEqual((m["agent"], m["prompts"], m["tmux"]), ("agy", 1, "work:2.1"))
+        self.assertIn("| **Agent** | AGY |", self.md(AGY_SID))
+        self.assertIn("hi there", self.md(AGY_SID))
+        state = (self.state / "panes" / "7").read_text().split("\t")
+        self.assertEqual(state[:4][::3], ["done", AGY_SID])
+
+    def test_turn_start_marks_running_later_calls_dont(self):
+        self.agy([], event="PreInvocation", invocationNum=0)
+        f = self.state / "panes" / "7"
+        self.assertTrue(f.read_text().startswith("running\t"))
+        f.write_text("done\t0\t\t" + AGY_SID + "\t\n")
+        self.agy([], event="PreInvocation", invocationNum=3)
+        self.assertTrue(f.read_text().startswith("done\t"))
+
+    def test_error_ending_is_unfinished_and_bad_input_still_answers(self):
+        self.agy([ask(0, "x"), answer(1, "", [{"name": "run_command", "args": {}}])],
+                 terminationReason="ERROR")
+        self.assertTrue(self.meta(AGY_SID)["unfinished"])
+        r = self.run_cr("agy-hook", stdin="not json")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "{}"))
+
+    def test_resume_closed_agy_session_uses_agy_command(self):
+        (self.tmp / "proj").mkdir()
+        self.agy([ask(0, "hello"), answer(1, "hi")], cwd=str(self.tmp / "proj"))
+        r = self.run_cr("resume", AGY_SID, env={"AGY_RESUME": "agy --conversation {id} --yolo"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"-l agy --conversation {AGY_SID} --yolo", self.calls())
 
 
 class Render(Env):

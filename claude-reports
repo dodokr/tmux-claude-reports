@@ -3,6 +3,8 @@
 
     claude-reports              open the picker (meant for: tmux display-popup -E)
     claude-reports hook         Stop hook: write the report (hook JSON on stdin)
+    claude-reports agy-hook     the same for AGY (Antigravity CLI): SessionStart, PreInvocation
+                                and Stop hooks in ~/.gemini/config/hooks.json
     claude-reports list         print reports, newest unread first (used by the picker)
     claude-reports show ID      print a report's markdown
     claude-reports open ID      open a report in the browser (served by `serve`, with buttons:
@@ -38,6 +40,9 @@ $CLAUDE_REPORTS_ASSETS    live-preview.nvim's static/ folder, for markdown-it re
                           (default: its lazy.nvim path; falls back to python-markdown)
 $CLAUDE_REPORTS_RESUME    resume command (default $CLAUDE_SESSIONS_RESUME, else
                           "claude --resume {id}"); used when claude-sessions is not installed
+$CLAUDE_REPORTS_AGY_RESUME
+                          resume command for AGY sessions (default $AGY_RESUME, else tmux
+                          option @agy-resume-command, else "agy --conversation {id}")
 """
 
 import base64
@@ -63,9 +68,11 @@ ASSETS = Path(os.environ.get("CLAUDE_REPORTS_ASSETS")
               or Path.home() / ".local/share/nvim/lazy/live-preview.nvim/static")
 RESUME = (os.environ.get("CLAUDE_REPORTS_RESUME") or os.environ.get("CLAUDE_SESSIONS_RESUME")
           or "claude --resume {id}")
+AGY_RESUME = os.environ.get("CLAUDE_REPORTS_AGY_RESUME") or os.environ.get("AGY_RESUME")
 PORT = int(os.environ.get("CLAUDE_REPORTS_PORT") or 47823)
 IDLE = float(os.environ.get("CLAUDE_REPORTS_IDLE") or 1800)
 TASKS = Path(os.environ.get("CLAUDE_TASKS_DIR") or XDG_STATE / "claude-tasks")
+PANES = STATE / "panes"  # the same per-pane state, for AGY sessions (see agy_hook)
 CONFIG = Path(os.environ.get("CLAUDE_REPORTS_CONFIG")
               or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "claude-reports")
 SELF = os.path.realpath(__file__)
@@ -114,7 +121,7 @@ def parse(path):
     """What a report needs from a transcript: metadata, prompts, files, and the final reply."""
     s = {"cwd": None, "branch": None, "started": None, "last": None, "entrypoint": None,
          "titles": {}, "prompts": [], "replies": [], "files": {}, "turn_files": {}, "final": [],
-         "said": "",
+         "said": "", "kept": [],
          "interrupted": False,
          "pending_tool": False}
     records = []
@@ -155,6 +162,8 @@ def parse(path):
         content = r["message"].get("content")
         if kind == "user":
             if origin.get("kind") not in (None, "human", "peer"):
+                if origin.get("kind") == "task-notification":
+                    keep_before_task(s)
                 continue
             if isinstance(content, list) and any(
                     isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
@@ -167,9 +176,10 @@ def parse(path):
             text, is_command = (peer_text(origin, raw), False) if peer else clean_prompt(raw)
             if text and not is_command:
                 if s["prompts"]:  # close the previous turn: keep what Claude answered
-                    s["replies"].append("\n\n".join(s["final"]) or s["said"])
+                    s["replies"].append(turn_reply(s))
                 s["prompts"].append(text)
                 s["final"], s["said"], s["interrupted"], s["pending_tool"] = [], "", False, False
+                s["kept"] = []
                 s["turn_files"] = {}
             continue
         # assistant: the final reply is the text after the last tool call of the last turn
@@ -191,6 +201,24 @@ def parse(path):
                     s["final"].append(t)
                     s["said"] = t  # last text of the turn, even if tool calls followed
     return s
+
+
+TASK_DONE = "\n\n---\n\n*A background task finished:*\n\n"
+
+
+def keep_before_task(s):
+    """A background task finished after the agent had replied, and it carries on in the same
+    turn. Keep the reply: the "text after the last tool call" rule would drop it once the agent
+    calls a tool again. (Mid-turn there is no reply yet: final is empty after a tool call.)"""
+    if s["prompts"] and s["final"] and not s["pending_tool"]:
+        s["kept"].append("\n\n".join(s["final"]))
+        s["final"], s["said"] = [], ""
+
+
+def turn_reply(s, final=None):
+    """The turn's reply: what came before background tasks finished, then the final text."""
+    final = "\n\n".join(s["final"]) or s["said"] if final is None else final
+    return TASK_DONE.join([*s["kept"], final] if final else s["kept"])
 
 
 SEP = "\n\n↳ "  # between a turn's prompt and messages that came in while Claude worked on it
@@ -217,6 +245,10 @@ def queued(s, r, active):
     """
     a = r.get("attachment")
     origin = a.get("origin") if isinstance(a, dict) else None
+    if (isinstance(origin, dict) and origin.get("kind") == "task-notification"
+            and not r.get("isSidechain") and not (active and r.get("uuid") and r["uuid"] not in active)):
+        keep_before_task(s)
+        return
     if not (isinstance(a, dict) and a.get("type") == "queued_command"
             and a.get("commandMode") == "prompt" and isinstance(origin, dict)
             and origin.get("kind") in ("human", "peer")):
@@ -236,6 +268,205 @@ def queued(s, r, active):
         s["prompts"][-1] += sep
     else:
         s["prompts"].append(text)
+
+
+# ---------------------------------------------------------------- AGY (Antigravity CLI)
+# AGY's transcript (brain/<id>/.system_generated/logs/transcript_full.jsonl) is one step per
+# line: USER_INPUT (your message, wrapped in <USER_REQUEST>), PLANNER_RESPONSE (model text
+# and/or tool_calls), GENERIC (a tool's result), SYSTEM_MESSAGE (e.g. a background task
+# finished). A message you send while AGY works waits for the turn to end and starts its own,
+# unless you send it right away (alt+m): then it lands mid-turn, right after a tool step.
+
+AGY_EDIT_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content",
+                  "multi_replace_file_content"}
+AGY_QUEUED = SEP + "Sent while AGY was working:\n\n"
+AGY_HOME = Path(os.environ.get("CLAUDE_REPORTS_AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+
+
+def agy_request(content):
+    """Your message from a USER_INPUT step: the text inside <USER_REQUEST>."""
+    start = content.find("<USER_REQUEST>")
+    end = content.rfind("</USER_REQUEST>")
+    if start >= 0 and end > start:
+        content = content[start + len("<USER_REQUEST>"):end]
+    else:
+        content = content.split("<ADDITIONAL_METADATA>", 1)[0]
+    return PASTE_TAG.sub("", CONTROL.sub("", content)).strip()
+
+
+def agy_arg(v):
+    """transcript.jsonl stores tool arguments JSON-encoded, transcript_full.jsonl as values."""
+    if isinstance(v, str) and v.startswith('"'):
+        try:
+            return json.loads(v)
+        except ValueError:
+            pass
+    return v
+
+
+def parse_agy(path):
+    """parse() for an AGY transcript: the same dict."""
+    s = {"cwd": None, "branch": None, "started": None, "last": None, "entrypoint": "agy",
+         "titles": {}, "prompts": [], "replies": [], "files": {}, "turn_files": {}, "final": [],
+         "said": "", "kept": [], "interrupted": False, "pending_tool": False, "running_tasks": set()}
+    prev = None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict):
+                continue
+            kind, ts = r.get("type"), r.get("created_at")
+            try:
+                idx = int(r.get("step_index"))
+            except (TypeError, ValueError):
+                idx = None
+            s["started"] = s["started"] or ts
+            s["last"] = max(s["last"] or "", ts or "") or None
+            content = r.get("content") if isinstance(r.get("content"), str) else ""
+            if kind == "USER_INPUT" and r.get("source") == "USER_EXPLICIT":
+                text = agy_request(content)
+                if not text:
+                    pass
+                # Mid-turn: right after a step of a turn that hadn't finished. A cancelled
+                # turn leaves a gap in the step numbers (the cancelled step isn't written).
+                elif (s["prompts"] and prev is not None and idx is not None
+                      and prev[0] == idx - 1 and not prev[1]):
+                    s["prompts"][-1] += AGY_QUEUED + text
+                else:
+                    if s["prompts"]:
+                        s["replies"].append(turn_reply(s))
+                    s["prompts"].append(text)
+                    s["final"], s["said"], s["interrupted"], s["pending_tool"] = [], "", False, False
+                    s["kept"] = []
+                    s["turn_files"] = {}
+                prev = (idx, False)
+                continue
+            if kind == "PLANNER_RESPONSE":
+                calls = r.get("tool_calls") if isinstance(r.get("tool_calls"), list) else []
+                t = CONTROL.sub("", content).strip()
+                if t and s["prompts"]:
+                    if calls:
+                        s["said"] = t
+                    else:
+                        s["final"].append(t)
+                        s["said"] = t
+                if calls:
+                    s["final"], s["pending_tool"] = [], True
+                    for c in calls:
+                        if not isinstance(c, dict) or c.get("name") not in AGY_EDIT_TOOLS:
+                            continue
+                        args = c.get("args") if isinstance(c.get("args"), dict) else {}
+                        p = agy_arg(args.get("Path") or args.get("TargetFile") or args.get("AbsolutePath"))
+                        if isinstance(p, str) and p:
+                            s["files"][p] = s["turn_files"][p] = None
+                prev = (idx, not calls)  # a reply without tool calls ends the turn
+                continue
+            if kind == "GENERIC":
+                s["pending_tool"] = False
+                if r.get("status") == "RUNNING" and (m := re.search(r"task id: (\S+)", content)):
+                    s["running_tasks"].add(m.group(1))
+            elif kind == "SYSTEM_MESSAGE":
+                keep_before_task(s)
+                for task in list(s["running_tasks"]):
+                    if task in content:
+                        s["running_tasks"].discard(task)
+            prev = (idx, False)
+    return s
+
+
+def agy_title(sid):
+    """The title AGY gave the conversation, from its summaries database, or ""."""
+    import sqlite3
+    db = AGY_HOME / "conversation_summaries.db"
+    if not db.is_file():
+        return ""
+    try:
+        con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            row = con.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ?",
+                              (sid,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return ""
+    return row[0] if row and isinstance(row[0], str) else ""
+
+
+def git_branch(cwd):
+    try:
+        return subprocess.run(["git", "-C", cwd, "branch", "--show-current"], capture_output=True,
+                              text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def agy_print_mode():
+    """True when the agy process running this hook is `agy -p` (a script, not you)."""
+    for pid in ancestors(os.getppid()):
+        if comm(pid) == "agy":
+            try:
+                args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1:]
+            except OSError:
+                return False
+            return any(a in (b"-p", b"--print", b"--prompt") or a.startswith((b"--print=", b"--prompt="))
+                       for a in args)
+    return False
+
+
+def pane_process(pane):
+    """"pid start" of the process right below the pane's shell that this hook descends from
+    (agy, or a wrapper that started it): while it lives, the session is open. As claude-tasks."""
+    root = tmux("display", "-p", "-t", pane, "#{pane_pid}").strip()
+    chain = ancestors(os.getpid())
+    for child, parent in zip(chain, chain[1:]):
+        if str(parent) == root:
+            return next(iter(started([child])), "")
+    return ""
+
+
+def set_pane_status(pane, status, cwd, sid):
+    """Record the pane's state like claude-tasks does for Claude, in PANES (claude-tasks'
+    own board and its tmux-resurrect restore only know how to resume Claude)."""
+    PANES.mkdir(parents=True, exist_ok=True)
+    write_atomic(PANES / pane.lstrip("%"),
+                 f"{status}\t{int(time.time())}\t{cwd}\t{sid}\t{pane_process(pane)}\n")
+
+
+def agy_hook():
+    """AGY hook (hooks.json): SessionStart, PreInvocation and Stop, AGY's hook JSON on stdin."""
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    event = data.get("hookEventName")
+    sid, cwd = data.get("conversationId") or "", data.get("cwd") or ""
+    pane = os.environ.get("TMUX_PANE", "")
+    if not ID.match(sid) or agy_print_mode():
+        return
+    if event == "SessionStart" and pane:
+        set_pane_status(pane, "idle", cwd, sid)
+    elif event == "PreInvocation" and pane and data.get("invocationNum", 0) == 0:
+        set_pane_status(pane, "running", cwd, sid)  # a turn starts (later calls are mid-turn)
+    elif event == "Stop":
+        if pane:
+            set_pane_status(pane, "done", cwd, sid)
+        transcript = data.get("transcriptPath") or ""
+        if not os.path.isfile(transcript):
+            return
+        s = parse_agy(transcript)
+        if not s["prompts"]:
+            return
+        s["cwd"] = cwd or None
+        s["branch"] = git_branch(cwd) if cwd else None
+        if title := agy_title(sid):
+            s["titles"]["ai"] = title
+        if data.get("terminationReason") not in (None, "", "NO_TOOL_CALL"):
+            s["interrupted"] = True  # error, cancel, token budget...
+        bg = 0 if data.get("fullyIdle", True) else max(1, len(s["running_tasks"]))
+        write_report(sid, s, transcript, pane, None, bg, "agy")
 
 
 def active_branch(records):
@@ -347,8 +578,8 @@ def answer(s, last_message=None):
         # call); use it when it ends with the same message.
         if not (s["final"] and s["final"][-1].strip() == lm):
             final = lm
-        return final, False
-    return final, bool(s["interrupted"] or s["pending_tool"] or not final)
+        return turn_reply(s, final), False
+    return turn_reply(s, final), bool(s["interrupted"] or s["pending_tool"] or not final)
 
 
 def page_of(s, last_message=None):
@@ -358,12 +589,16 @@ def page_of(s, last_message=None):
             "report": final or s["said"], "said_only": not final and bool(s["said"])}
 
 
-def build(sid, s, info, ended, last_message=None, background=0):
+AGENT_NAMES = {"claude": "Claude", "agy": "AGY"}
+
+
+def build(sid, s, info, ended, last_message=None, background=0, agent="claude"):
     """(metadata dict, markdown) for a session's latest reply.
 
     last_message is the Stop hook's last_assistant_message: Claude's final reply, which the
     transcript may not hold yet when the hook runs.
     """
+    name = AGENT_NAMES.get(agent, agent)
     title, title_kind = None, None
     for kind, value in (("custom", s["titles"].get("custom")), ("ai", s["titles"].get("ai")),
                         ("pane", info.get("pane_title")),
@@ -387,10 +622,12 @@ def build(sid, s, info, ended, last_message=None, background=0):
         "cwd": cwd, "branch": s["branch"] or "", "started": s["started"],
         "ended": ended, "prompts": len(s["prompts"]), "files": files,
         "unfinished": unfinished, "background": background,
-        "unread": not info.get("watched", False),
+        "unread": not info.get("watched", False), "agent": agent,
     }
 
     rows = []
+    if agent != "claude":
+        rows.append(("Agent", name))
     if meta["tmux"]:
         rows.append(("tmux", code(meta["tmux"])))
     rows.append(("Folder", code(home(cwd) or "?")))
@@ -404,10 +641,10 @@ def build(sid, s, info, ended, last_message=None, background=0):
 
     md = [f"# {title or '(untitled)'}", ""]
     if unfinished:
-        md += ["> **Unfinished:** the session ended before Claude finished its reply.", ""]
+        md += [f"> **Unfinished:** the session ended before {name} finished its reply.", ""]
     if background:
         md += [f"> **Still working:** {background} background task{'s' if background > 1 else ''} "
-               "running; Claude may continue and update this report.", ""]
+               f"running; {name} may continue and update this report.", ""]
     md += ["| | |", "|---|---|"]
     md += [f"| **{k}** | {v.replace('|', chr(92) + '|')} |" for k, v in rows] + [""]
     if s["prompts"]:
@@ -415,7 +652,7 @@ def build(sid, s, info, ended, last_message=None, background=0):
     if final:
         md += ["## Report", "", final, ""]
     elif s["said"]:
-        md += ["## Report", "", "*Last thing Claude wrote before the session ended:*", "",
+        md += ["## Report", "", f"*Last thing {name} wrote before the session ended:*", "",
                s["said"], ""]
     else:
         md += ["## Report", "", "*(no reply)*", ""]
@@ -452,12 +689,12 @@ AVATAR_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"
 
 
 def avatars():
-    """{"you": data URI, "claude": data URI} from CONFIG/avatar-you.* and avatar-claude.*.
+    """{"you", "claude", "agy": data URI} from CONFIG/avatar-you.*, avatar-claude.*, avatar-agy.*.
 
     Embedded in the page, so it needs no extra request. Small pictures only (≤ 256 KB).
     """
     out = {}
-    for who in ("you", "claude"):
+    for who in ("you", "claude", "agy"):
         for ext, mime in AVATAR_TYPES.items():
             f = CONFIG / f"avatar-{who}{ext}"
             try:
@@ -514,14 +751,18 @@ def hook():
     # `claude -p` and SDK runs from scripts would flood the list; inside tmux they are yours.
     if not s["prompts"] or ((s["entrypoint"] or "").startswith("sdk") and not pane):
         return
-    STATE.mkdir(parents=True, exist_ok=True)
     bg = data.get("background_tasks")
-    meta, md = build(sid, s, tmux_info(pane), time.time(), data.get("last_assistant_message"),
-                     len(bg) if isinstance(bg, list) else 0)
+    write_report(sid, s, transcript, pane, data.get("last_assistant_message"),
+                 len(bg) if isinstance(bg, list) else 0)
+
+
+def write_report(sid, s, transcript, pane, last_message, background, agent="claude"):
+    STATE.mkdir(parents=True, exist_ok=True)
+    meta, md = build(sid, s, tmux_info(pane), time.time(), last_message, background, agent)
     write_atomic(STATE / f"{sid}.md", md)
     write_atomic(STATE / f"{sid}.turns.json", json.dumps(earlier_turns(s), ensure_ascii=False))
     write_atomic(STATE / f"{sid}.page.json",
-                 json.dumps(page_of(s, data.get("last_assistant_message")), ensure_ascii=False))
+                 json.dumps(page_of(s, last_message), ensure_ascii=False))
     meta["transcript"] = os.path.abspath(transcript)
     write_atomic(STATE / f"{sid}.json", json.dumps(meta, ensure_ascii=False, indent=1))
     (STATE / "html" / f"{sid}.html").unlink(missing_ok=True)
@@ -600,9 +841,14 @@ def live_sessions():
     status and since (epoch seconds) are claude-tasks' state of the pane: "running" after you
     send a prompt, "waiting" on a permission prompt or question, "done" after a reply.
     """
-    try:
-        files = list(TASKS.iterdir())
-    except OSError:
+    files = []
+    for d in (TASKS, PANES):
+        try:
+            files += [f for f in d.iterdir() if f.name.isdigit()]
+        except OSError:
+            pass
+    ours = {str(f) for f in files if f.parent == PANES}
+    if not files:
         return {}
     panes = {}
     for line in tmux("list-panes", "-a", "-F", "#{pane_id}\t#S:#I.#P").splitlines():
@@ -618,8 +864,10 @@ def live_sessions():
         pane = "%" + f.name
         if len(fields) >= 4 and fields[3] and pane in panes:
             since = int(fields[1]) if fields[1].isdigit() else 0
-            entries.append((fields[3], pane, fields[4] if len(fields) > 4 else "",
-                            fields[0], since))
+            proc = fields[4] if len(fields) > 4 else ""
+            if str(f) in ours and not proc:
+                continue  # AGY state always names the process; without one it can't be checked
+            entries.append((fields[3], pane, proc, fields[0], since))
     alive = started({p for _, _, proc, *_ in entries if (p := proc.split(" ", 1)[0]).isdigit()})
     alive_pids = {a.split(" ", 1)[0] for a in alive}
 
@@ -645,7 +893,7 @@ def transcript_of(meta):
 _prompts_cache = {}
 
 
-def latest_prompts(path):
+def latest_prompts(path, agent="claude"):
     """parse(path)["prompts"], cached on mtime and size: the page asks every 5 s."""
     try:
         st = os.stat(path)
@@ -654,7 +902,7 @@ def latest_prompts(path):
     key = (st.st_mtime_ns, st.st_size)
     hit = _prompts_cache.get(path)
     if not hit or hit[0] != key:
-        hit = _prompts_cache[path] = (key, parse(path)["prompts"])
+        hit = _prompts_cache[path] = (key, (parse_agy if agent == "agy" else parse)(path)["prompts"])
     return hit[1]
 
 
@@ -671,7 +919,7 @@ def busy(meta, live):
     prompt = ""
     path = transcript_of(meta)
     if path:
-        prompts = latest_prompts(path)
+        prompts = latest_prompts(path, meta.get("agent", "claude"))
         if len(prompts) > meta.get("prompts", 0):
             prompt = prompts[-1].split(SEP)[0].strip()
     return {"busy": entry[2], "since": entry[3], "prompt": clip(prompt, 2000)}
@@ -704,7 +952,10 @@ def list_reports():
             where = f"\x1b[{c}m{mark} {fit(target, 18)}\x1b[0m"
         else:
             where = f"\x1b[90m  {fit('closed', 18)}\x1b[0m"
-        print(f"{m['id']}\t\x1b[{color}m{icon}\x1b[0m {fit(m.get('title', ''), 38)}  {where} "
+        title = fit(m.get("title", ""), 38)
+        if m.get("agent") == "agy":
+            title = "\x1b[35magy\x1b[0m " + fit(m.get("title", ""), 34)
+        print(f"{m['id']}\t\x1b[{color}m{icon}\x1b[0m {title}  {where} "
               f"\x1b[90m{fit(folder, 14)} {ago(m.get('ended', 0)):>4}\x1b[0m")
 
 
@@ -836,8 +1087,13 @@ def resume(sid):
     meta = load(sid)
     set_unread(meta, False)
     env = tmux_env()
+    agy = meta.get("agent") == "agy"
+    if agy and (live := live_sessions().get(sid)):
+        tmux("switch-client", "-t", live[0], ";", "select-window", "-t", live[0], ";",
+             "select-pane", "-t", live[0])
+        return
     # claude-sessions jumps to the pane if the session is still open, else resumes it.
-    if shutil.which("claude-sessions"):
+    if not agy and shutil.which("claude-sessions"):
         r = subprocess.run(["claude-sessions", "open", sid], capture_output=True, text=True, env=env)
         if r.returncode == 0:
             return
@@ -846,7 +1102,11 @@ def resume(sid):
         msg = f"claude-reports: project folder {cwd} no longer exists"
         tmux("display-message", msg)
         sys.exit(msg)
-    cmd = RESUME.replace("{id}", shlex.quote(sid))
+    template = RESUME
+    if agy:
+        template = (AGY_RESUME or tmux("show", "-gqv", "@agy-resume-command").strip()
+                    or "agy --conversation {id}")
+    cmd = template.replace("{id}", shlex.quote(sid))
     if env.get("TMUX"):
         # Typed into a shell, so the window stays usable after claude exits.
         pane = tmux("new-window", "-P", "-F", "#{pane_id}", "-c", cwd).strip()
@@ -964,6 +1224,7 @@ h1.title { font-size: 26px; line-height: 1.25; font-weight: 600; letter-spacing:
 .prop.status { color: var(--muted); } .prop.status.open { color: var(--green); }
 .prop.status.running, .card.running { color: var(--amber); } .prop.status.waiting, .card.waiting { color: var(--red); }
 .prop.status span, .card b { color: var(--fg); }
+.prop.agent { color: var(--blue); }
 .prop.unread { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 35%, var(--line)); }
 button.prop { font-weight: 400; } button.prop:hover { color: var(--fg); }
 .running .dot { animation: pulse 1.6s ease-in-out infinite; }
@@ -983,6 +1244,7 @@ button.prop { font-weight: 400; } button.prop:hover { color: var(--fg); }
 .avatar { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center;
           background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
 .avatar.claude { background: var(--accent-bg); color: var(--accent); border-color: transparent; }
+.avatar.agy { background: color-mix(in srgb, var(--blue) 15%, transparent); color: var(--blue); border-color: transparent; }
 .avatar.peer { color: var(--blue); }
 .avatar.pic { border-color: var(--line); background: var(--panel-2); overflow: hidden; }
 .avatar.pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -1117,7 +1379,7 @@ def top_html(served, title):
             f'<button id="newer" class="primary" title="Claude replied again since this page was loaded">{svg("reload")}<span>New reply · Reload</span></button>'
             f'<button id="focus" title="Show the pane in tmux and raise its Konsole window">{svg("go")}<span class="label">Go to pane</span></button>'
             f'<button id="read">{svg("check")}<span class="label">Mark read</span></button>'
-            f'<button id="kill" class="danger" title="Kill the Claude session and close its tmux pane">{svg("x")}<span class="label">Kill session</span></button>'
+            f'<button id="kill" class="danger" title="Kill the session and close its tmux pane">{svg("x")}<span class="label">Kill session</span></button>'
             "</div>")
     return (f'<header class="top"><div class="top-in"><div class="crumbs"><span class="app">{svg("spark")}Reports</span>'
             f'<span class="sep">/</span><span class="cur">{html.escape(title)}</span></div>{actions}</div></header>')
@@ -1219,13 +1481,14 @@ function prompt(text) {
   m.append(av, head, body);
   return m;
 }
+const AGENT = META.agent_name || 'Claude';
 function reply(text, saidOnly) {
   const m = el('div', 'msg');
-  const av = avatar('claude', 'spark');
+  const av = META.agent === 'agy' ? avatar('agy', 'spark') : avatar('claude', 'spark');
   const head = el('div', 'msg-head');
-  head.append(el('b', '', 'Claude'), 'replied');
+  head.append(el('b', '', AGENT), 'replied');
   const body = el('div', 'msg-body');
-  if (saidOnly) body.append(el('p', 'said-only', 'Last thing Claude wrote before the session ended:'));
+  if (saidOnly) body.append(el('p', 'said-only', 'Last thing ' + AGENT + ' wrote before the session ended:'));
   body.append(text ? markdown(text) : el('p', 'said-only', '(no reply)'));
   m.append(av, head, body);
   return m;
@@ -1245,6 +1508,7 @@ function setLive(s) {
   LIVE = s;
   const props = document.getElementById('props');
   props.replaceChildren();
+  if (META.agent && META.agent !== 'claude') props.append(prop('spark', AGENT, 'agent', 'Agent'));
   if (s) {
     const st = s.busy === 'waiting' ? ['waiting', 'Waiting for you']
              : s.busy === 'running' ? ['running', 'Working']
@@ -1287,9 +1551,9 @@ function note(text) {
   c.append(el('span', 'dot'), el('b', '', text));
   notes.append(c);
 }
-if (META.unfinished) note('Unfinished: the session ended before Claude finished its reply.');
+if (META.unfinished) note('Unfinished: the session ended before ' + AGENT + ' finished its reply.');
 if (META.background) note('Still working: ' + META.background + ' background task' + (META.background > 1 ? 's' : '') +
-                          ' running; Claude may continue and update this report.');
+                          ' running; ' + AGENT + ' may continue and update this report.');
 
 const thread = document.getElementById('thread');
 if (PAGE) {
@@ -1390,7 +1654,7 @@ $('newer').onclick = () => location.reload();
 $('focus').onclick = () => call('POST', '/api/focus/' + ID);
 $('read').onclick = () => call('POST', '/api/' + (state && !state.unread ? 'unread' : 'read') + '/' + ID);
 $('kill').onclick = () => {
-  if (confirm('Kill this Claude session and close its tmux pane (' + state.target + ')?\n\nThe report stays.'))
+  if (confirm('Kill this session and close its tmux pane (' + state.target + ')?\n\nThe report stays.'))
     call('POST', '/api/kill/' + ID);
 };
 // Check for a newer reply when you come back to the tab, and every 5 s while it's visible.
@@ -1419,7 +1683,8 @@ def view_of(meta):
             "folder": home(meta.get("cwd") or ""), "branch": meta.get("branch", ""),
             "ended": meta.get("ended", 0), "turn": meta.get("prompts", 0),
             "session": duration(start, end) if start else "", "files": meta.get("files") or [],
-            "unfinished": bool(meta.get("unfinished")), "background": meta.get("background", 0)}
+            "unfinished": bool(meta.get("unfinished")), "background": meta.get("background", 0),
+            "agent": meta.get("agent", "claude"), "agent_name": AGENT_NAMES.get(meta.get("agent", "claude"), "Claude")}
 
 
 def page_files(sid):
@@ -1699,15 +1964,18 @@ def open_pane(pane):
     """Open the report of the session that claude-tasks recorded for a tmux pane."""
     if not re.fullmatch(r"%?\d+", pane or ""):
         sys.exit(f"claude-reports: bad pane {pane!r}")
-    try:
-        fields = (TASKS / pane.lstrip("%")).read_text().rstrip("\n").split("\t")
-    except OSError:
-        fields = []
-    sid = fields[3] if len(fields) > 3 else ""
+    pane = "%" + pane.lstrip("%")
+    sid = next((i for i, (p, *_) in live_sessions().items() if p == pane), "")
+    if not sid:  # e.g. a pane whose process claude-tasks didn't record
+        try:
+            fields = (TASKS / pane.lstrip("%")).read_text().rstrip("\n").split("\t")
+        except OSError:
+            fields = []
+        sid = fields[3] if len(fields) > 3 else ""
     if not sid:
-        msg = "claude-reports: no Claude session in this pane"
+        msg = "claude-reports: no Claude or AGY session in this pane"
     elif find(sid) is None:
-        msg = "claude-reports: no report yet (one appears when Claude finishes a reply)"
+        msg = "claude-reports: no report yet (one appears when the agent finishes a reply)"
     else:
         return open_report(sid)
     tmux("display-message", msg)
@@ -1806,6 +2074,13 @@ def main(argv):
         except Exception as e:  # never break Claude; leave a trace instead
             with open(STATE / "errors.log", "a") as f:
                 f.write(f"{datetime.now().isoformat()} {type(e).__name__}: {e}\n")
+    elif cmd == "agy-hook":
+        try:
+            agy_hook()
+        except Exception as e:  # never break AGY; leave a trace instead
+            with open(STATE / "errors.log", "a") as f:
+                f.write(f"{datetime.now().isoformat()} agy {type(e).__name__}: {e}\n")
+        print("{}")  # AGY expects a JSON object back
     elif cmd == "list":
         list_reports()
     elif cmd in ("show", "open", "resume", "delete", "toggle") and len(args) == 1:
