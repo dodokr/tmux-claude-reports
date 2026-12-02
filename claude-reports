@@ -121,7 +121,7 @@ def parse(path):
     """What a report needs from a transcript: metadata, prompts, files, and the final reply."""
     s = {"cwd": None, "branch": None, "started": None, "last": None, "entrypoint": None,
          "titles": {}, "prompts": [], "replies": [], "files": {}, "turn_files": {}, "final": [],
-         "said": "", "kept": [],
+         "said": "", "kept": "", "sep": PART,
          "interrupted": False,
          "pending_tool": False}
     records = []
@@ -179,7 +179,7 @@ def parse(path):
                     s["replies"].append(turn_reply(s))
                 s["prompts"].append(text)
                 s["final"], s["said"], s["interrupted"], s["pending_tool"] = [], "", False, False
-                s["kept"] = []
+                s["kept"], s["sep"] = "", PART
                 s["turn_files"] = {}
             continue
         # assistant: the final reply is the text after the last tool call of the last turn
@@ -189,6 +189,7 @@ def parse(path):
             if not isinstance(b, dict):
                 continue
             if b.get("type") == "tool_use":
+                keep_before_tool(s)
                 s["final"], s["pending_tool"] = [], True
                 if b.get("name") in EDIT_TOOLS:
                     inp = b.get("input") or {}
@@ -203,22 +204,45 @@ def parse(path):
     return s
 
 
-TASK_DONE = "\n\n---\n\n*A background task finished:*\n\n"
+# The reply is the text after the turn's last tool call, plus what the agent wrote before
+# that if it is a real message (an answer, then a commit; a reply, then a background task
+# finishing), not narration like "Let me check the tests." Parts are kept in s["kept"].
+PART = "\n\n---\n\n"
+TASK_DONE = PART + "*A background task finished:*\n\n"
+
+
+def substantial(text):
+    return len(text) >= 200 or "\n" in text.strip()
+
+
+def keep(s, text, sep_after=PART):
+    s["kept"] += (s["sep"] if s["kept"] else "") + text
+    s["sep"] = sep_after
+
+
+def keep_before_tool(s):
+    """The agent calls a tool: keep what it wrote since the last one if it's a message."""
+    text = "\n\n".join(s["final"])
+    if s["prompts"] and text and substantial(text):
+        keep(s, text)
 
 
 def keep_before_task(s):
     """A background task finished after the agent had replied, and it carries on in the same
-    turn. Keep the reply: the "text after the last tool call" rule would drop it once the agent
-    calls a tool again. (Mid-turn there is no reply yet: final is empty after a tool call.)"""
+    turn. Keep the reply. (Mid-turn there is no reply yet: final is empty after a tool call.)"""
     if s["prompts"] and s["final"] and not s["pending_tool"]:
-        s["kept"].append("\n\n".join(s["final"]))
+        keep(s, "\n\n".join(s["final"]), TASK_DONE)
         s["final"], s["said"] = [], ""
+    elif s["kept"]:
+        s["sep"] = TASK_DONE
 
 
 def turn_reply(s, final=None):
-    """The turn's reply: what came before background tasks finished, then the final text."""
+    """The turn's reply: the parts kept along the way, then the final text."""
     final = "\n\n".join(s["final"]) or s["said"] if final is None else final
-    return TASK_DONE.join([*s["kept"], final] if final else s["kept"])
+    if not s["kept"]:
+        return final
+    return s["kept"] + s["sep"] + final if final else s["kept"]
 
 
 SEP = "\n\n↳ "  # between a turn's prompt and messages that came in while Claude worked on it
@@ -308,7 +332,8 @@ def parse_agy(path):
     """parse() for an AGY transcript: the same dict."""
     s = {"cwd": None, "branch": None, "started": None, "last": None, "entrypoint": "agy",
          "titles": {}, "prompts": [], "replies": [], "files": {}, "turn_files": {}, "final": [],
-         "said": "", "kept": [], "interrupted": False, "pending_tool": False, "running_tasks": set()}
+         "said": "", "kept": "", "sep": PART, "interrupted": False, "pending_tool": False,
+         "running_tasks": set()}
     prev = None
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -340,7 +365,7 @@ def parse_agy(path):
                         s["replies"].append(turn_reply(s))
                     s["prompts"].append(text)
                     s["final"], s["said"], s["interrupted"], s["pending_tool"] = [], "", False, False
-                    s["kept"] = []
+                    s["kept"], s["sep"] = "", PART
                     s["turn_files"] = {}
                 prev = (idx, False)
                 continue
@@ -348,12 +373,10 @@ def parse_agy(path):
                 calls = r.get("tool_calls") if isinstance(r.get("tool_calls"), list) else []
                 t = CONTROL.sub("", content).strip()
                 if t and s["prompts"]:
-                    if calls:
-                        s["said"] = t
-                    else:
-                        s["final"].append(t)
-                        s["said"] = t
+                    s["final"].append(t)
+                    s["said"] = t
                 if calls:
+                    keep_before_tool(s)
                     s["final"], s["pending_tool"] = [], True
                     for c in calls:
                         if not isinstance(c, dict) or c.get("name") not in AGY_EDIT_TOOLS:

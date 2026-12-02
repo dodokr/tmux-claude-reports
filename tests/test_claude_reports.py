@@ -192,6 +192,20 @@ class Parse(Env):
         s = cr.parse(self.transcript([rec("user", raw, isMeta=True, origin={"kind": "peer"})]))
         self.assertEqual(s["prompts"], ["Message from session api-work:\n\nThe migration is done."])
 
+    def test_answer_before_housekeeping_tool_calls_is_kept(self):
+        answer_text = "Yes, it's worth trying.\n\n1. Install it.\n2. Import the profile."
+        s = cr.parse(self.transcript([
+            prompt("does FortiClient make sense?"),
+            say("Let me check the notes."),  # narration: dropped
+            tool("Read", file_path="/n.md"),
+            result(),
+            say(answer_text),
+            tool("Write", file_path="/t.md", content="x"),
+            result(),
+            say("Committed and pushed."),
+        ]))
+        self.assertEqual(cr.answer(s)[0], answer_text + cr.PART + "Committed and pushed.")
+
     def test_reply_before_a_background_task_finished_is_kept(self):
         # How Claude Code records it: an attachment (older versions: a user record).
         notify = {"type": "attachment", "timestamp": "2026-11-20T10:02:00.000Z",
