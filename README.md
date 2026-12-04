@@ -176,6 +176,7 @@ it. If you change the report port, change it in `background.js` too.
 | `CLAUDE_REPORTS_IDLE` | `1800` | seconds without requests before the server exits |
 | `CLAUDE_REPORTS_CONFIG` | `$XDG_CONFIG_HOME/claude-reports` | where avatar pictures are |
 | `CLAUDE_REPORTS_RESUME` | `$CLAUDE_SESSIONS_RESUME`, else `claude --resume {id}` | used without claude-sessions |
+| `CLAUDE_REPORTS_EDITOR` | `nvim` | editor behind a file page's "Open in nvim" button (gets `+LINE -- PATH`) |
 | `CLAUDE_REPORTS_AGY_RESUME` | `$AGY_RESUME`, else tmux option `@agy-resume-command`, else `agy --conversation {id}` | resumes a closed AGY session |
 
 **Avatars:** put `avatar-you.jpg` and `avatar-claude.jpg` (or `.png`, `.webp`, `.gif`, up to
@@ -188,6 +189,35 @@ find the exact browser window showing the report and raise it.
 
 `claude -p` and SDK runs get a report only when they run inside tmux, so scripts that call
 Claude in the background don't flood the list.
+
+## File links
+
+Links to files in a reply open in the browser, served by the same server:
+
+- `[statusline.sh](file:///home/you/.config/statusline.sh)`, `[notes](/home/you/notes/plan.md)`,
+  `[a](~/notes/a.md)` and relative paths (from the session's folder) all work.
+- A line suffix `:42`, `:42:5` or `#L42` scrolls to that line and highlights it.
+- Inline code that is a path in your home folder (`` `~/notes/plan.md` ``) becomes a link too.
+- The rows under "Files changed" are links.
+
+A markdown file is rendered like a report (with a "Show source" toggle), and its own links and
+images work the same way, so you can click from note to note. Code and text are highlighted
+by file extension, with line numbers. Images and PDFs are shown as they are; a folder shows
+its contents. Every file page has **Copy path** and **Open in nvim**: a new tmux window next to
+the session's pane (or in your latest session) running `nvim +LINE -- PATH`, then focused.
+
+What can be shown is limited, because a transcript can contain any link:
+
+- only files under your home folder, after resolving symlinks;
+- never `~/.ssh`, `~/.gnupg`, `~/.password-store`, `~/.aws`, `~/.kube`, `~/.docker`, browser
+  profiles, keyrings, `~/.config/gh`, or the reports folder (it holds the token);
+- never a path with a part named like `.env*`, `*credential*`, `*secret*`, `*passw*`, `id_*`,
+  `*.pem`, `*.key`, `*.p12`, `*.kdbx`, `.netrc`, `.git-credentials` or `token`;
+- text files up to 2 MB; binary files are refused.
+
+The file pages need the same cookie as the reports, and "Open in nvim" the same checks as the
+other buttons (see Safety). SVG files are sent with a sandboxing CSP, so a script inside one
+can't reach the server.
 
 ## AGY (Antigravity CLI)
 
@@ -267,6 +297,8 @@ what stops it:
   address bar. It can still show up in Chrome's local history. Anyone who can read your Chrome
   history can already read the token file, so this adds no new access. If it ever leaks,
   delete the token file and a new one is made.
+- **Files a report links to** (`/f/<id>?path=…`): only with the cookie, only under your home
+  folder, and never key or password stores. See "File links" for the exact rules.
 - Assets are served only from the live-preview.nvim folder and only as
   `.js`/`.css`/fonts/`.svg`. Paths that try to climb out (`../`) are refused.
 

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from urllib.parse import quote
 from datetime import datetime
 from pathlib import Path
 
@@ -80,6 +81,7 @@ case "$1" in
             *) echo /dev/pts/1 ;;
         esac ;;
     list-panes) printf '%%7\\twork:2.1\\n' ;;
+    new-window) echo %9 ;;
 esac
 """)
         self.fake("browser", f'#!/bin/sh\necho "browser $*" >> {self.log}\n')
@@ -581,7 +583,7 @@ class Commands(Env):
         r = self.run_cr("resume", "aaaa", env={"PATH": path, "CLAUDE_REPORTS_RESUME": "cc --resume {id}"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"tmux new-window -P -F #{{pane_id}} -c {self.tmp / 'proj'}", self.calls())
-        self.assertIn("send-keys -t  -l cc --resume aaaa", self.calls())
+        self.assertIn("send-keys -t %9 -l cc --resume aaaa", self.calls())
 
 
 def step(i, kind, content="", source="MODEL", status="DONE", **extra):
@@ -844,6 +846,80 @@ class Server(Env):
                                    {"Cookie": self.cookie, "X-Claude-Reports": self.token})
         self.assertEqual(status, 200)
         self.assertFalse(json.loads(body)["state"]["open"])
+
+    def files(self):
+        """A home folder with notes, secrets and a way out; the server only sees this HOME."""
+        home = self.tmp / "home"
+        (home / "notes").mkdir(parents=True)
+        (home / "notes/a.md").write_text("# Plan\n\nsee [b](b.py:3)\n")
+        (home / "notes/b.py").write_text("x = 1\n")
+        (home / "notes/pic.png").write_bytes(b"\x89PNG fake")
+        (home / "notes/logo.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>")
+        (home / ".ssh").mkdir()
+        (home / ".ssh/id_ed25519").write_text("PRIVATE KEY")
+        (home / "notes/.env").write_text("API=SECRET")
+        (self.tmp / "outside.txt").write_text("OUTSIDE")
+        (home / "notes/out").symlink_to(self.tmp / "outside.txt")
+        self.proc.kill()
+        self.proc.wait()
+        self.env["HOME"] = str(home)
+        self.proc = subprocess.Popen([str(SCRIPT), "serve"], env={**self.env, "CLAUDE_REPORTS_IDLE": "60"},
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.proc.kill)
+        for _ in range(100):
+            try:
+                if self.req("GET", "/ping")[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.05)
+        return home
+
+    def view(self, path):
+        status, headers, body = self.req("GET", f"/f/{SID}?path={quote(path)}", {"Cookie": self.cookie})
+        return status, headers, body
+
+    def test_linked_files_open_only_from_home_and_never_secrets(self):
+        self.with_markdown_it()
+        home = self.files()
+        self.assertEqual(self.req("GET", f"/f/{SID}?path={quote(str(home / 'notes/a.md'))}")[0], 403)
+        for path in (str(home / "notes/a.md"), "~/notes/a.md", (home / "notes/a.md").as_uri()):
+            status, headers, body = self.view(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn('"kind": "markdown"', body)
+            self.assertIn("see [b](b.py:3)", body)
+            self.assertIn("script-src 'self' 'nonce-", headers["Content-Security-Policy"])
+        self.assertIn('"kind": "code"', self.view("~/notes/b.py")[2])
+        self.assertIn('"kind": "dir"', self.view("~/notes")[2])
+        for path, why in (("~/.ssh/id_ed25519", "keys or passwords"), ("~/notes/.env", "keys or passwords"),
+                          (str(self.tmp / "outside.txt"), "only files in your home"),
+                          ("~/notes/out", "only files in your home"),
+                          (str(self.state / "token"), "only files in your home"),
+                          ("~/notes/nope.md", "no such file")):
+            body = self.view(path)[2]
+            self.assertIn(why, body, path)
+            self.assertNotIn("PRIVATE KEY", body)
+            self.assertNotIn("SECRET", body)
+            self.assertNotIn("OUTSIDE", body)
+
+    def test_linked_images_are_sent_as_they_are(self):
+        home = self.files()
+        status, headers, body = self.view("~/notes/pic.png")
+        self.assertEqual((status, headers["Content-Type"]), (200, "image/png"))
+        status, headers, _ = self.view("~/notes/logo.svg")
+        self.assertIn("sandbox", headers["Content-Security-Policy"])
+
+    def test_open_in_nvim_needs_the_header_and_an_allowed_file(self):
+        home = self.files()
+        h = {"Origin": self.origin, "Cookie": self.cookie, "X-Claude-Reports": self.token}
+        path = quote(str(home / "notes/b.py"))
+        self.assertEqual(self.req("POST", f"/api/nvim/{SID}?path={path}&line=3",
+                                  {k: v for k, v in h.items() if k != "X-Claude-Reports"})[0], 403)
+        status, _, body = self.req("POST", f"/api/nvim/{SID}?path={path}&line=3", h)
+        self.assertEqual(status, 200, body)
+        self.assertIn(f"new-window -P -F #{{pane_id}} -c {home}/notes nvim +3 -- {home}/notes/b.py", self.calls())
+        status, _, body = self.req("POST", f"/api/nvim/{SID}?path={quote('~/.ssh/id_ed25519')}", h)
+        self.assertEqual(status, 403)
+        self.assertNotIn(".ssh", self.calls())
 
     def test_kill_only_a_pane_that_still_runs_the_session(self):
         status, body = self.post("kill")

@@ -43,6 +43,7 @@ $CLAUDE_REPORTS_RESUME    resume command (default $CLAUDE_SESSIONS_RESUME, else
 $CLAUDE_REPORTS_AGY_RESUME
                           resume command for AGY sessions (default $AGY_RESUME, else tmux
                           option @agy-resume-command, else "agy --conversation {id}")
+$CLAUDE_REPORTS_EDITOR    editor for a linked file's "Open in nvim" button (default nvim)
 """
 
 import base64
@@ -1287,7 +1288,10 @@ details.bubble > summary::-webkit-details-marker { display: none; }
 details.bubble > summary .first { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
 details.bubble > summary .more { flex: none; font-size: 12px; color: var(--faint); }
 details.bubble[open] > summary { display: none; }
-details.bubble > .full { padding: 10px 14px; }
+details.bubble > .full { padding: 10px 14px 4px; }
+details.bubble > .collapse { display: flex; justify-content: flex-end; padding: 0 6px 6px; white-space: normal; }
+details.bubble > .collapse button { height: 24px; font-size: 12px; }
+[hidden] { display: none !important; }
 .said-only { font-size: 13px; color: var(--amber); margin: 0 0 8px; }
 
 /* markdown, tuned */
@@ -1331,6 +1335,7 @@ details.bubble > .full { padding: 10px 14px; }
 .file + .file { border-top: 1px solid var(--line); }
 .file svg { color: var(--faint); }
 .file .dir { color: var(--faint); }
+a.file { text-decoration: none; } a.file:hover { background: var(--panel); }
 
 /* earlier turns */
 .timeline { list-style: none; margin: 0; padding: 0; position: relative; }
@@ -1375,6 +1380,7 @@ ICONS = {
     "reload": '<path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/>',
     "copy": '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/>',
     "expand": '<path d="m4.5 6 3.5 3.5L11.5 6"/>',
+    "collapse": '<path d="m4.5 10 3.5-3.5 3.5 3.5"/>',
 }
 
 
@@ -1408,27 +1414,19 @@ def top_html(served, title):
             f'<span class="sep">/</span><span class="cur">{html.escape(title)}</span></div>{actions}</div></header>')
 
 
-RENDER_JS = r"""
+COMMON_JS = r"""
 const J = (id) => { const e = document.getElementById(id); return e ? JSON.parse(e.textContent) : null; };
-const META = J('meta'), PAGE = J('page'), SRC = J('src'), TURNS = J('turns') || [], ICONS = J('icons');
-const AVATARS = J('avatars') || {};
-function avatar(kind, iconName) {  // your picture from the config folder, else an icon
-  const a = el('div', 'avatar ' + kind);
-  if (AVATARS[kind]) {
-    const img = el('img');
-    img.src = AVATARS[kind];
-    img.alt = '';
-    a.classList.add('pic');
-    a.append(img);
-  } else a.append(icon(iconName));
-  return a;
-}
+const ICONS = J('icons');
+// Where file links go: {url: '/f/<id>' when served (else null), cwd, home}.
+const FILES = J('file-links') || { url: null, cwd: '', home: '' };
 const md = window.markdownit({ html: false, linkify: true, highlight: (str, lang) => {
   if (window.hljs && lang && hljs.getLanguage(lang)) {
     try { return hljs.highlight(str, { language: lang }).value; } catch (_) {}
   }
   return '';
 }});
+// markdown-it drops file: links by default; they are handled below. Scripts stay out.
+md.validateLink = (url) => !/^\s*(javascript|vbscript|data):/i.test(url);
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -1440,18 +1438,61 @@ function icon(name) {  // the markup is ours (ICONS), never transcript text
   t.innerHTML = '<svg class="i" viewBox="0 0 16 16" aria-hidden="true">' + ICONS[name] + '</svg>';
   return t.content.firstChild;
 }
-function ago(t) {
-  const s = Math.max(0, Date.now() / 1000 - t);
-  if (s < 60) return 'just now';
-  if (s < 3600) return Math.round(s / 60) + ' min ago';
-  if (s < 86400) return Math.round(s / 3600) + ' h ago';
-  return Math.round(s / 86400) + ' d ago';
+// A link to a local file: {path, line}, or null for web links and anchors.
+// file:///x, /abs, ~/x and relative paths; a :42, :42:5 or #L42 suffix is the line.
+function fileTarget(href, base) {
+  href = href.trim();
+  if (/^file:/i.test(href)) {
+    try { const u = new URL(href); href = decodeURIComponent(u.pathname) + u.hash; } catch (_) { return null; }
+  } else if (!href || href.startsWith('#') || href.startsWith('//') || /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(href)) {
+    return null;
+  } else {
+    try { href = decodeURI(href); } catch (_) {}
+  }
+  let line = '';
+  const m = /(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)$/.exec(href);
+  if (m) { line = m[1] || m[2]; href = href.slice(0, m.index); }
+  href = href.replace(/[?#].*$/, '');
+  if (!href) return null;
+  if (href === '~' || href.startsWith('~/')) href = FILES.home + href.slice(1);
+  else if (!href.startsWith('/') && base) href = base.replace(/\/$/, '') + '/' + href;
+  return { path: href, line };
 }
-const oneLine = (t) => t.replace(/\s+/g, ' ').trim();
-// Markdown from the transcript, through markdown-it with html: false: shown, never run.
-function markdown(text, cls) {
+function fileUrl(t) {
+  if (FILES.url) return FILES.url + '?path=' + encodeURIComponent(t.path) + (t.line ? '&line=' + t.line : '');
+  return t.path.startsWith('/') ? 'file://' + encodeURI(t.path) : null;  // a standalone page
+}
+// Links to files open them through the server (Chrome won't open file:// from an http page);
+// home paths in `code` become links too. Web links open in a new tab.
+function fileLinks(d, base) {
+  for (const code of d.querySelectorAll(':not(pre) > code')) {
+    const t = code.textContent;
+    if (code.closest('a') || !/^~?\/[^\s`'"<>]+$/.test(t)) continue;
+    if (!(t.startsWith('~/') || (FILES.home && t.startsWith(FILES.home + '/')))) continue;
+    const a = el('a');
+    a.href = t;
+    code.replaceWith(a);
+    a.append(code);
+  }
+  for (const a of d.querySelectorAll('a[href]')) {
+    const t = fileTarget(a.getAttribute('href'), base);
+    if (t) {
+      const u = fileUrl(t);
+      if (u) { a.href = u; a.classList.add('file-link'); a.title = t.path + (t.line ? ':' + t.line : ''); }
+      else a.removeAttribute('href');
+    }
+    if (a.getAttribute('href') && !a.getAttribute('href').startsWith('#')) { a.target = '_blank'; a.rel = 'noopener'; }
+  }
+  for (const img of d.querySelectorAll('img[src]')) {
+    const t = fileTarget(img.getAttribute('src'), base);
+    if (t && fileUrl(t)) img.src = fileUrl(t);
+  }
+}
+// Markdown from the transcript (or a file), through markdown-it with html: false: shown, never run.
+function markdown(text, cls, base) {
   const d = el('div', 'markdown-body' + (cls ? ' ' + cls : ''));
   d.innerHTML = md.render(text);
+  fileLinks(d, base === undefined ? FILES.cwd : base);
   for (const pre of d.querySelectorAll('pre')) {
     const b = el('button', 'copy');
     b.append(icon('copy'), 'Copy');
@@ -1464,6 +1505,30 @@ function markdown(text, cls) {
   }
   return d;
 }
+"""
+
+RENDER_JS = r"""
+const META = J('meta'), PAGE = J('page'), SRC = J('src'), TURNS = J('turns') || [];
+const AVATARS = J('avatars') || {};
+function avatar(kind, iconName) {  // your picture from the config folder, else an icon
+  const a = el('div', 'avatar ' + kind);
+  if (AVATARS[kind]) {
+    const img = el('img');
+    img.src = AVATARS[kind];
+    img.alt = '';
+    a.classList.add('pic');
+    a.append(img);
+  } else a.append(icon(iconName));
+  return a;
+}
+function ago(t) {
+  const s = Math.max(0, Date.now() / 1000 - t);
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400) return Math.round(s / 3600) + ' h ago';
+  return Math.round(s / 86400) + ' d ago';
+}
+const oneLine = (t) => t.replace(/\s+/g, ' ').trim();
 // A prompt as plain text, collapsed to its first line when there is more.
 function bubble(text) {
   text = text.trim();
@@ -1472,7 +1537,14 @@ function bubble(text) {
   const d = el('details', 'bubble');
   const s = el('summary');
   s.append(el('span', 'first', first), el('span', 'more', text.length.toLocaleString() + ' characters · expand'));
-  d.append(s, el('div', 'full', text));
+  const full = el('div', 'full', text), foot = el('div', 'collapse'), b = el('button', 'ghost');
+  b.append(icon('collapse'), 'Collapse');
+  b.onclick = () => {
+    d.open = false;
+    if (d.getBoundingClientRect().top < 56) d.scrollIntoView({ block: 'center' });  // it was above the screen
+  };
+  foot.append(b);
+  d.append(s, full, foot);
   return d;
 }
 // "Message from session X:" marks a prompt another Claude session sent.
@@ -1593,10 +1665,12 @@ if (PAGE && META.files.length) {
   h.append(el('h2', '', 'Files changed'), String(META.files.length));
   const list = el('div', 'files');
   for (const f of META.files) {
-    const row = el('div', 'file');
+    let row = el('div', 'file');
     const cut = f.lastIndexOf('/') + 1;
     const path = el('span');
     path.append(el('span', 'dir', f.slice(0, cut)), f.slice(cut));
+    const t = fileTarget(f, FILES.cwd), u = t && fileUrl(t);
+    if (u) { row = Object.assign(el('a', 'file'), { href: u, target: '_blank', rel: 'noopener', title: t.path }); }
     row.append(icon('file'), path);
     list.append(row);
   }
@@ -1753,8 +1827,9 @@ def render(meta, md, token=None, nonce=None, turns=None, page=None):
         body = top_html(served, meta.get("title", "Report")) + MAIN_HTML
         body += (blob("src", md) + blob("turns", turns or []) + blob("meta", view_of(meta))
                  + blob("page", page) + blob("icons", ICONS) + blob("avatars", avatars())
+                 + blob("file-links", files_view(meta, served))
                  + f'<script src="{asset("markdown/markdown-it.min.js")}"></script>'
-                 f'<script{n}>{RENDER_JS}</script>')
+                 f'<script{n}>{COMMON_JS}{RENDER_JS}</script>')
     else:
         head += f"<style{n}>{PAGE_CSS.split('/* top bar */')[0]}{FALLBACK_CSS}</style>"
         try:
@@ -1772,6 +1847,255 @@ def render(meta, md, token=None, nonce=None, turns=None, page=None):
         js = BAR_JS % (json.dumps(meta["id"]), json.dumps(token), json.dumps(meta.get("ended", 0)))
         body += f"<script{n}>{js.replace('</', '<' + chr(92) + '/')}</script>"
     return f"{head}</head><body>{body}</body></html>\n"
+
+
+# ---------------------------------------------------------------- files a report links to
+# /f/<report id>?path=… shows a file from a report's links: markdown rendered, code
+# highlighted, images and PDFs as they are, folders as a list. Only under your home folder,
+# and never folders or names that usually hold keys and passwords.
+
+FILE_MAX = 2 * 1024 * 1024
+FILE_BLOCKED_DIRS = (".ssh", ".gnupg", ".password-store", ".aws", ".kube", ".docker", ".pki",
+                     ".local/share/keyrings", ".mozilla", ".config/google-chrome", ".config/chromium",
+                     ".config/BraveSoftware", ".config/gh", ".gemini/oauth_creds.json")
+FILE_BLOCKED_NAME = re.compile(
+    r"^\.env($|\.)|credential|secret|passw|^\.netrc$|^\.pgpass$|^\.git-credentials$"
+    r"|^id_[a-z0-9]+$|\.(pem|key|p12|pfx|kdbx|keystore|jks)$|^token(\.|$)", re.I)
+RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+             ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp", ".ico": "image/x-icon",
+             ".svg": "image/svg+xml", ".pdf": "application/pdf"}
+EDITOR = os.environ.get("CLAUDE_REPORTS_EDITOR") or "nvim"
+
+
+def files_view(meta, served):
+    """What the page script needs to turn file links into links."""
+    return {"url": f"/f/{meta['id']}" if served else None, "cwd": meta.get("cwd") or "",
+            "home": str(Path.home())}
+
+
+def linked_file(meta, raw):
+    """(resolved Path, None) for a file a report links to, or (None, why it isn't shown)."""
+    raw = (raw or "").strip()
+    if raw.startswith("file:"):
+        raw = unquote(urlsplit(raw).path)
+    path = Path(os.path.expanduser(raw))
+    if not raw:
+        return None, "no file given"
+    if not path.is_absolute():
+        if not meta.get("cwd"):
+            return None, "a relative path, and the session's folder is unknown"
+        path = Path(meta["cwd"]) / path
+    root = Path.home().resolve()
+    try:
+        path = path.resolve()  # through symlinks: the target is what gets checked
+    except (OSError, RuntimeError):
+        return None, "the path can't be resolved"
+    if not path.is_relative_to(root):
+        return None, "only files in your home folder are shown"
+    rel = path.relative_to(root).as_posix()
+    if (any(rel == d or rel.startswith(d + "/") for d in FILE_BLOCKED_DIRS)
+            or path.is_relative_to(STATE.resolve())
+            or any(FILE_BLOCKED_NAME.search(part) for part in path.relative_to(root).parts)):
+        return None, "this may hold keys or passwords, so it isn't shown"
+    if not path.exists():
+        return None, "no such file"
+    return path, None
+
+
+def file_view(meta, raw, line):
+    """The page data for a linked file (not for RAW_TYPES, which are sent as they are)."""
+    path, why = linked_file(meta, raw)
+    shown = home(str(path)) if path else raw
+    view = {"path": str(path) if path else raw, "shown": shown, "line": line, "error": why}
+    if why:
+        return view
+    if path.is_dir():
+        try:
+            entries = sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError as e:
+            return {**view, "error": f"can't list it ({e.strerror})"}
+        return {**view, "kind": "dir", "entries": [[p.name, p.is_dir()] for p in entries[:2000]]}
+    try:
+        size = path.stat().st_size
+        if size > FILE_MAX:
+            return {**view, "error": f"too big to show ({size // 1024 // 1024} MB)"}
+        data = path.read_bytes()
+    except OSError as e:
+        return {**view, "error": f"can't read it ({e.strerror})"}
+    if b"\0" in data[:8192]:
+        return {**view, "error": "a binary file"}
+    kind = "markdown" if path.suffix.lower() in (".md", ".markdown", ".mdx") else "code"
+    return {**view, "kind": kind, "text": data.decode("utf-8", errors="replace")}
+
+
+def file_page(meta, view, nonce, token):
+    n = f' nonce="{nonce}"'
+
+    def blob(id_, value):
+        return (f'<script type="application/json" id="{id_}">'
+                f'{json.dumps(value, ensure_ascii=False).replace("</", "<" + chr(92) + "/")}</script>')
+
+    head = (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{html.escape(os.path.basename(view["path"].rstrip("/")) or view["path"])}'
+            f' · {html.escape(view["shown"])}</title>')
+    if not (ASSETS / "markdown/markdown-it.min.js").is_file():
+        # Without the page assets: the text as it is.
+        body = (f'<pre>{html.escape(view.get("text") or view.get("error") or "")}</pre>')
+        return f"{head}<style{n}>body{{margin:24px}}</style></head><body>{body}</body></html>\n"
+    if (ASSETS / "markdown/github-markdown.min.css").is_file():
+        head += '<link rel="stylesheet" href="/assets/markdown/github-markdown.min.css">'
+    head += f"<style{n}>{PAGE_CSS}{FILE_CSS}</style>"
+    if (ASSETS / "highlight/highlight.min.js").is_file():
+        head += ('<link rel="stylesheet" href="/assets/highlight/main.css">'
+                 '<script src="/assets/highlight/highlight.min.js"></script>')
+    report = meta.get("title", "Report")
+    top = (f'<header class="top"><div class="top-in"><div class="crumbs">'
+           f'<a class="app" href="/r/{meta["id"]}">{svg("spark")}Reports</a><span class="sep">/</span>'
+           f'<a class="report" href="/r/{meta["id"]}">{html.escape(report)}</a><span class="sep">/</span>'
+           f'<span class="cur">{html.escape(os.path.basename(view["path"].rstrip("/")))}</span></div>'
+           '<span class="toast" id="status"></span><div class="actions">'
+           f'<button id="copy-path">{svg("copy")}<span class="label">Copy path</span></button>'
+           f'<button id="nvim" class="primary" title="Open it in {html.escape(EDITOR)} in a new tmux window">'
+           f'{svg("term")}<span class="label">Open in {html.escape(EDITOR)}</span></button>'
+           '</div></div></header><main class="page wide" id="main"></main>')
+    files = {**files_view(meta, True), "cwd": view["path"] if view.get("kind") == "dir"
+             else os.path.dirname(view["path"])}
+    js = f"const ID = {json.dumps(meta['id'])}, TOKEN = {json.dumps(token)};\n" + FILE_JS
+    body = (top + blob("file", view) + blob("file-links", files) + blob("icons", ICONS)
+            + '<script src="/assets/markdown/markdown-it.min.js"></script>'
+            + f'<script{n}>{COMMON_JS}{js.replace("</", "<" + chr(92) + "/")}</script>')
+    return f"{head}</head><body>{body}</body></html>\n"
+
+
+def open_in_editor(meta, raw, line):
+    """Open a linked file in $CLAUDE_REPORTS_EDITOR in a new tmux window, next to the
+    session's pane when it's open. (HTTP status, message)."""
+    path, why = linked_file(meta, raw)
+    if why:
+        return 403 if "home" in why or "keys" in why else 404, why
+    cmd = shlex.join([*shlex.split(EDITOR), *([f"+{line}"] if line else []), "--", str(path)])
+    folder = path if path.is_dir() else path.parent
+    args = ["new-window", "-P", "-F", "#{pane_id}", "-c", str(folder)]
+    if live := live_sessions().get(meta["id"]):
+        # new-window takes a window, not a pane: the window after the session's own.
+        window = tmux("display", "-p", "-t", live[0], "#{session_name}:#{window_index}").strip()
+        if window:
+            args += ["-a", "-t", window]
+    pane = tmux(*args, cmd).strip()
+    if not pane:
+        return 409, "couldn't open a tmux window (is tmux running?)"
+    ok, msg = focus_pane(pane)
+    return 200, f"opened in {EDITOR}" + ("" if ok else f" ({msg})")
+
+
+FILE_CSS = r"""
+.crumbs a { color: inherit; text-decoration: none; } .crumbs a:hover { color: var(--fg); }
+.crumbs .report { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 30%; }
+.page.wide { max-width: 980px; }
+.path { font: 12.5px/1.4 var(--mono); color: var(--muted); margin: -6px 0 22px; word-break: break-all; }
+.code { display: grid; grid-template-columns: auto minmax(0, 1fr); position: relative;
+        border: 1px solid var(--line); border-radius: 8px; background: var(--panel); overflow-x: auto;
+        font: 12.5px/20px var(--mono); }
+.code pre { margin: 0; padding: 12px 0; font: inherit; }
+.code .nums { text-align: right; color: var(--faint); padding: 12px 10px 12px 14px; user-select: none;
+              border-right: 1px solid var(--line); }
+.code .src { padding: 12px 16px; white-space: pre; }
+.code .src code { font: inherit; background: none; }
+.code .mark { position: absolute; left: 0; right: 0; height: 20px; background: var(--accent-bg);
+              border-left: 2px solid var(--accent); pointer-events: none; }
+.dir-list { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.dir-list a { display: flex; align-items: center; gap: 9px; padding: 7px 12px; color: var(--fg);
+              text-decoration: none; font: 12.5px/1.4 var(--mono); }
+.dir-list a + a { border-top: 1px solid var(--line); }
+.dir-list a:hover { background: var(--panel); }
+.dir-list svg { color: var(--faint); }
+.toolbar { display: flex; gap: 6px; margin: -8px 0 18px; }
+"""
+
+FILE_JS = r"""
+const F = J('file'), main = document.getElementById('main');
+const $ = (id) => document.getElementById(id);
+let toastTimer = null;
+function toast(text) {
+  $('status').textContent = text;
+  $('status').classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('status').classList.remove('on'), 5000);
+}
+const name = F.path.replace(/\/$/, '').split('/').pop() || F.path;
+main.append(el('h1', 'title', name), el('div', 'path', F.shown + (F.line ? ':' + F.line : '')));
+const LANG = { sh: 'bash', bash: 'bash', zsh: 'bash', fish: 'bash', yml: 'yaml', conf: 'ini', service: 'ini',
+  socket: 'ini', timer: 'ini', h: 'cpp', hpp: 'cpp', cc: 'cpp', cxx: 'cpp', rs: 'rust', ts: 'typescript',
+  tsx: 'typescript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript', py: 'python', rb: 'ruby',
+  kt: 'kotlin', md: 'markdown', jsonl: 'json', tf: 'ini', tex: 'latex', lua: 'lua', vim: 'vim' };
+function lang(path) {
+  const base = path.split('/').pop(), ext = base.includes('.') ? base.split('.').pop().toLowerCase() : '';
+  if (/^(Makefile|GNUmakefile)$/.test(base)) return 'makefile';
+  if (/^(Dockerfile|Containerfile)/.test(base)) return 'dockerfile';
+  if (!window.hljs) return null;
+  const l = LANG[ext] || ext;
+  return l && hljs.getLanguage(l) ? l : null;
+}
+function code(text, line) {
+  const box = el('div', 'code');
+  const lines = text.replace(/\n$/, '').split('\n');
+  const nums = el('pre', 'nums', lines.map((_, i) => i + 1).join('\n'));
+  const src = el('pre', 'src'), c = el('code');
+  const l = text.length < 400000 && lang(F.path);
+  if (l) { try { c.innerHTML = hljs.highlight(text, { language: l }).value; } catch (_) { c.textContent = text; } }
+  else c.textContent = text;
+  src.append(c);
+  box.append(nums, src);
+  if (line && line <= lines.length) {
+    const m = el('div', 'mark');
+    m.style.top = (12 + (line - 1) * 20) + 'px';
+    box.append(m);
+    requestAnimationFrame(() => m.scrollIntoView({ block: 'center' }));
+  }
+  return box;
+}
+if (F.error) {
+  const c = el('div', 'card note');
+  c.append(el('span', 'dot'), el('b', '', "Can't show this: " + F.error));
+  main.append(c);
+} else if (F.kind === 'dir') {
+  const list = el('div', 'dir-list');
+  const up = F.path.replace(/\/[^/]*\/?$/, '') || '/';
+  const row = (label, path, dir) => {
+    const a = el('a');
+    a.href = FILES.url + '?path=' + encodeURIComponent(path);
+    a.append(icon(dir ? 'folder' : 'file'), label + (dir ? '/' : ''));
+    list.append(a);
+  };
+  row('..', up, true);
+  for (const [n, dir] of F.entries) row(n, F.path.replace(/\/$/, '') + '/' + n, dir);
+  main.append(list);
+} else if (F.kind === 'markdown') {
+  const bar = el('div', 'toolbar'), toggle = el('button', 'ghost', 'Show source');
+  bar.append(toggle);
+  const rendered = markdown(F.text), source = code(F.text, F.line);
+  let showSource = !!F.line;
+  const show = () => { rendered.hidden = showSource; source.hidden = !showSource;
+                       toggle.textContent = showSource ? 'Show rendered' : 'Show source'; };
+  toggle.onclick = () => { showSource = !showSource; show(); };
+  main.append(bar, rendered, source);
+  show();
+} else {
+  main.append(code(F.text, +F.line || 0));
+}
+$('copy-path').onclick = async () => {
+  try { await navigator.clipboard.writeText(F.path); toast('Copied ' + F.path); } catch (_) { toast(F.path); }
+};
+$('nvim').disabled = !!F.error;
+$('nvim').onclick = async () => {
+  try {
+    const q = '?path=' + encodeURIComponent(F.path) + (F.line ? '&line=' + F.line : '');
+    const r = await fetch('/api/nvim/' + ID + q, { method: 'POST', headers: { 'X-Claude-Reports': TOKEN } });
+    toast((await r.json()).message);
+  } catch (_) { toast('claude-reports server is not running'); }
+};
+"""
 
 
 # ---------------------------------------------------------------- server
@@ -1872,11 +2196,42 @@ def make_handler(port, secret, touch):
                 turns, page = page_files(sid)  # None for older reports: the markdown has it all
                 return self.send(200, render(meta, md, secret, nonce, turns, page), "text/html",
                                  [("Content-Security-Policy", csp)])
+            if m := re.fullmatch(r"/f/([A-Za-z0-9-]+)", url.path):
+                return self.linked(m.group(1), parse_qs(url.query))
             if m := re.fullmatch(r"/api/state/([A-Za-z0-9-]+)", url.path):
                 if not (self.cookie_ok() and self.header_token_ok()):
                     return self.reply(403, "forbidden")
                 return self.reply(200, "", m.group(1)) if find(m.group(1)) else self.reply(404, "no such report")
             self.send(404, "not found", "text/plain")
+
+        def linked(self, sid, query):
+            """A file linked from a report (see linked_file for what may be shown)."""
+            if not self.cookie_ok():
+                return self.send(403, "Open the report from the claude-reports popup first.", "text/plain")
+            meta = find(sid)
+            if meta is None:
+                return self.send(404, "No such report (deleted or pruned).", "text/plain")
+            raw = query.get("path", [""])[0]
+            line = query.get("line", [""])[0]
+            line = int(line) if line.isdigit() else 0
+            path, _ = linked_file(meta, raw)
+            if path and path.is_file() and (ctype := RAW_TYPES.get(path.suffix.lower())):
+                try:
+                    if path.stat().st_size > 50 * FILE_MAX:
+                        return self.send(413, "too big", "text/plain")
+                    data = path.read_bytes()
+                except OSError:
+                    return self.send(404, "can't read it", "text/plain")
+                # An SVG can carry scripts: sandboxed, they get no access to this origin.
+                csp = [("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; "
+                        "style-src 'unsafe-inline'; sandbox")] if ctype == "image/svg+xml" else []
+                return self.send(200, data, ctype, csp)
+            nonce = secrets.token_urlsafe(16)
+            csp = (f"default-src 'none'; script-src 'self' 'nonce-{nonce}'; "
+                   f"style-src 'self' 'nonce-{nonce}'; font-src 'self'; img-src 'self' data:; "
+                   "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            page = file_page(meta, file_view(meta, raw, line), nonce, secret)
+            return self.send(200, page, "text/html", [("Content-Security-Policy", csp)])
 
         def header_token_ok(self):
             # A custom header: browsers only let a page send one cross-origin after a CORS
@@ -1889,9 +2244,18 @@ def make_handler(port, secret, touch):
             if not (self.host_ok() and origin in {f"http://{o}" for o in origins}
                     and self.cookie_ok() and self.header_token_ok()):
                 return self.reply(403, "forbidden")
-            m = re.fullmatch(r"/api/(read|unread|focus|kill)/([A-Za-z0-9-]+)", urlsplit(self.path).path)
+            url = urlsplit(self.path)
+            m = re.fullmatch(r"/api/(read|unread|focus|kill|nvim)/([A-Za-z0-9-]+)", url.path)
             if not m:
                 return self.reply(404, "not found")
+            if m.group(1) == "nvim":
+                meta = find(m.group(2))
+                if meta is None:
+                    return self.reply(404, "no such report")
+                q = parse_qs(url.query)
+                line = q.get("line", [""])[0]
+                status, msg = open_in_editor(meta, q.get("path", [""])[0], int(line) if line.isdigit() else 0)
+                return self.reply(status, msg)
             status, msg = act(m.group(1), m.group(2))
             self.reply(status, msg, m.group(2))
 
