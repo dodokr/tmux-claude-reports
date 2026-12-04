@@ -1852,7 +1852,8 @@ def render(meta, md, token=None, nonce=None, turns=None, page=None):
 # ---------------------------------------------------------------- files a report links to
 # /f/<report id>?path=… shows a file from a report's links: markdown rendered, code
 # highlighted, images and PDFs as they are, folders as a list. Only under your home folder,
-# and never folders or names that usually hold keys and passwords.
+# and never folders or names that usually hold keys and passwords. The state folder is hidden
+# too, as it holds the server's token; only the reports' own markdown opens from it.
 
 FILE_MAX = 2 * 1024 * 1024
 FILE_BLOCKED_DIRS = (".ssh", ".gnupg", ".password-store", ".aws", ".kube", ".docker", ".pki",
@@ -1871,6 +1872,13 @@ def files_view(meta, served):
     """What the page script needs to turn file links into links."""
     return {"url": f"/f/{meta['id']}" if served else None, "cwd": meta.get("cwd") or "",
             "home": str(Path.home())}
+
+
+def report_markdown(path):
+    """True for a report's own markdown in the state folder. Its page already shows that text,
+    so a link to it may open; everything else in there (the token above all) stays hidden."""
+    return (path.parent == STATE.resolve() and path.suffix == ".md"
+            and re.fullmatch(r"[A-Za-z0-9-]+", path.stem) is not None)
 
 
 def linked_file(meta, raw):
@@ -1894,7 +1902,7 @@ def linked_file(meta, raw):
         return None, "only files in your home folder are shown"
     rel = path.relative_to(root).as_posix()
     if (any(rel == d or rel.startswith(d + "/") for d in FILE_BLOCKED_DIRS)
-            or path.is_relative_to(STATE.resolve())
+            or (path.is_relative_to(STATE.resolve()) and not report_markdown(path))
             or any(FILE_BLOCKED_NAME.search(part) for part in path.relative_to(root).parts)):
         return None, "this may hold keys or passwords, so it isn't shown"
     if not path.exists():

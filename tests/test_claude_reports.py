@@ -860,6 +860,11 @@ class Server(Env):
         (home / "notes/.env").write_text("API=SECRET")
         (self.tmp / "outside.txt").write_text("OUTSIDE")
         (home / "notes/out").symlink_to(self.tmp / "outside.txt")
+        self.serve_from(home)
+        return home
+
+    def serve_from(self, home):
+        """Restart the server with another home folder."""
         self.proc.kill()
         self.proc.wait()
         self.env["HOME"] = str(home)
@@ -872,7 +877,6 @@ class Server(Env):
                     break
             except OSError:
                 time.sleep(0.05)
-        return home
 
     def view(self, path):
         status, headers, body = self.req("GET", f"/f/{SID}?path={quote(path)}", {"Cookie": self.cookie})
@@ -900,6 +904,20 @@ class Server(Env):
             self.assertNotIn("PRIVATE KEY", body)
             self.assertNotIn("SECRET", body)
             self.assertNotIn("OUTSIDE", body)
+
+    def test_a_reports_markdown_opens_from_the_state_folder_and_nothing_else_there(self):
+        self.with_markdown_it()
+        self.serve_from(self.tmp)  # the state folder is now inside the home folder, as in real use
+        body = self.view(str(self.state / f"{SID}.md"))[2]
+        self.assertIn('"kind": "markdown"', body)
+        self.assertNotIn("keys or passwords", body)
+        (self.state / "sub").mkdir()
+        (self.state / "sub" / f"{SID}.md").write_text("nested")
+        (self.state / "notes.txt.md").write_text("not a report id")
+        for name in ("token", f"{SID}.json", f"{SID}.turns.json", "", f"sub/{SID}.md", "notes.txt.md"):
+            body = self.view(str(self.state / name))[2]
+            self.assertIn("keys or passwords", body, name)
+            self.assertNotIn('"kind"', body, name)  # no content was read into the page
 
     def test_linked_images_are_sent_as_they_are(self):
         home = self.files()
