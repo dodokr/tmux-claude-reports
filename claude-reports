@@ -118,8 +118,9 @@ def clean_prompt(text):
     return PASTE_TAG.sub("", text).strip(), False
 
 
-def parse(path):
-    """What a report needs from a transcript: metadata, prompts, files, and the final reply."""
+def parse(path, sidechain=False):
+    """What a report needs from a transcript: metadata, prompts, files, and the final reply.
+    sidechain: the transcript is a fork's (a continued /btw), whose records are all marked so."""
     s = {"cwd": None, "branch": None, "started": None, "last": None, "entrypoint": None,
          "titles": {}, "prompts": [], "replies": [], "files": {}, "turn_files": {}, "final": [],
          "said": "", "kept": "", "sep": PART,
@@ -149,9 +150,17 @@ def parse(path):
             continue
         origin = r.get("origin") if isinstance(r.get("origin"), dict) else {}
         peer = kind == "user" and origin.get("kind") == "peer"
+        # A message you sent while a fork worked: a meta user record that wraps it.
+        if (kind == "user" and r.get("isMeta") and origin.get("kind") == "human"
+                and (sidechain or not r.get("isSidechain"))
+                and (m := MIDTURN.match(CONTROL.sub("", text_of(content := r["message"].get("content")))))):
+            if s["prompts"] and m.group(1).strip():
+                s["prompts"][-1] += QUEUED + m.group(1).strip()
+            continue
         # A message from another session is marked meta, but it is the turn's prompt.
-        if any(r.get(k) for k in ("isSidechain", "isCompactSummary", "isVisibleInTranscriptOnly",
-                                  "isApiErrorMessage") + (() if peer else ("isMeta",))):
+        if any(r.get(k) for k in (() if sidechain else ("isSidechain",))
+               + ("isCompactSummary", "isVisibleInTranscriptOnly", "isApiErrorMessage")
+               + (() if peer else ("isMeta",))):
             continue
         if active and r.get("uuid") and r["uuid"] not in active:
             continue  # on a branch that a rewind abandoned
@@ -175,6 +184,10 @@ def parse(path):
                 s["interrupted"] = True
                 continue
             text, is_command = (peer_text(origin, raw), False) if peer else clean_prompt(raw)
+            if sidechain and text.startswith("<fork-boilerplate>"):
+                # Forking a /btw re-asks its question, wrapped in instructions for the fork.
+                directive = text.rsplit("Your directive:", 1)[-1].strip()
+                text = FORKED if s["prompts"] and directive == s["prompts"][0].strip() else directive
             if text and not is_command:
                 if s["prompts"]:  # close the previous turn: keep what Claude answered
                     s["replies"].append(turn_reply(s))
@@ -246,6 +259,9 @@ def turn_reply(s, final=None):
     return s["kept"] + s["sep"] + final if final else s["kept"]
 
 
+MIDTURN = re.compile(r"The user sent a new message while you were working:\n(.*?)"
+                     r"(?:\n\nThis is how Claude Code surfaces messages.*)?\s*$", re.S)
+FORKED = "(Continued as a fork: the same question again, now with the session's tools.)"
 SEP = "\n\n↳ "  # between a turn's prompt and messages that came in while Claude worked on it
 QUEUED = SEP + "Sent while Claude was working:\n\n"
 PEER_TAG = re.compile(r"</?cross-session-message\b[^>]*>")
@@ -616,7 +632,7 @@ def page_of(s, last_message=None):
 AGENT_NAMES = {"claude": "Claude", "agy": "AGY"}
 
 
-def build(sid, s, info, ended, last_message=None, background=0, agent="claude"):
+def build(sid, s, info, ended, last_message=None, background=0, agent="claude", side=()):
     """(metadata dict, markdown) for a session's latest reply.
 
     last_message is the Stop hook's last_assistant_message: Claude's final reply, which the
@@ -682,6 +698,7 @@ def build(sid, s, info, ended, last_message=None, background=0, agent="claude"):
         md += ["## Report", "", "*(no reply)*", ""]
     if files:
         md += ["## Files changed", ""] + [f"- {code(f)}" for f in files] + [""]
+    md += side_markdown(side)
     turns = earlier_turns(s)[:MD_TURNS]
     if turns:
         # Plain markdown for the terminal preview; the browser page shows these collapsed.
@@ -694,6 +711,74 @@ def build(sid, s, info, ended, last_message=None, background=0, agent="claude"):
         if hidden:
             md += [f"*{hidden} older prompt{'s' if hidden > 1 else ''} not shown*", ""]
     return meta, "\n".join(md)
+
+
+# ---------------------------------------------------------------- side questions (/btw)
+# Claude Code never saves a /btw answer. Continuing one (forking it) turns it into a fork
+# subagent: <transcript>/subagents/agent-<id>.jsonl, marked isFork in its .meta.json, starting
+# with the question and its answer; the main transcript records the /btw as commandRun. The
+# fork's replies fire the main session's Stop hook. Forks that Claude spawns itself (the Agent
+# tool) and /btw questions that weren't forked aren't shown.
+
+def epoch(ts):
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return 0
+
+
+def btw_questions(transcript):
+    """{question: epoch} of the /btw questions the transcript records (the forked ones)."""
+    out = {}
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"commandRun"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                run = r.get("commandRun") if isinstance(r, dict) else None
+                if isinstance(run, dict) and run.get("command") == "btw" and (run.get("args") or "").strip():
+                    out.setdefault(run["args"].strip(), epoch(r.get("timestamp")))
+    except OSError:
+        pass
+    return out
+
+
+def side_threads(transcript):
+    """The session's forked /btw questions, newest first: [{"question", "at", "last", "turns"}]."""
+    questions = btw_questions(transcript)
+    if not questions:
+        return []
+    threads = []
+    for meta_file in (Path(transcript).with_suffix("") / "subagents").glob("agent-*.meta.json"):
+        try:
+            fm = json.loads(meta_file.read_text(encoding="utf-8"))
+            if not (isinstance(fm, dict) and fm.get("isFork")):
+                continue
+            t = parse(meta_file.with_name(meta_file.name.replace(".meta.json", ".jsonl")), sidechain=True)
+        except (OSError, ValueError):
+            continue
+        q = t["prompts"][0].strip() if t["prompts"] else ""
+        if q not in questions:
+            continue  # a fork Claude spawned itself
+        replies = t["replies"] + [turn_reply(t) or t["said"]]
+        threads.append({"question": q, "at": questions[q], "last": epoch(t["last"]) or questions[q],
+                        "turns": [{"prompt": p, "reply": r} for p, r in zip(t["prompts"], replies)]})
+    return sorted(threads, key=lambda t: t["at"], reverse=True)
+
+
+def side_markdown(threads):
+    if not threads:
+        return []
+    md = ["## Side questions (/btw)", ""]
+    for t in threads:
+        q = clip(" ".join(t["question"].split()), 150)
+        n = len(t["turns"])
+        md.append(f"- ↳ {q} *({n} turn{'s' if n > 1 else ''})*")
+    return md + [""]
 
 
 EARLIER = "## Earlier in this session"
@@ -744,14 +829,14 @@ def prune():
         meta = find(f.stem)
         if meta is None or meta.get("ended", 0) < cutoff:
             remove(f.stem)
-    for f in [*STATE.glob("*.turns.json"), *STATE.glob("*.page.json")]:  # orphans
+    for f in [*STATE.glob("*.turns.json"), *STATE.glob("*.page.json"), *STATE.glob("*.side.json")]:  # orphans
         if not (STATE / f"{f.name.split('.', 1)[0]}.json").exists():
             f.unlink(missing_ok=True)
 
 
 def remove(sid):
     for p in (STATE / f"{sid}.json", STATE / f"{sid}.md", STATE / f"{sid}.turns.json",
-              STATE / f"{sid}.page.json", STATE / "html" / f"{sid}.html"):
+              STATE / f"{sid}.page.json", STATE / f"{sid}.side.json", STATE / "html" / f"{sid}.html"):
         p.unlink(missing_ok=True)
 
 
@@ -782,7 +867,17 @@ def hook():
 
 def write_report(sid, s, transcript, pane, last_message, background, agent="claude"):
     STATE.mkdir(parents=True, exist_ok=True)
-    meta, md = build(sid, s, tmux_info(pane), time.time(), last_message, background, agent)
+    side = side_threads(transcript) if agent == "claude" else []
+    # A reply in a forked /btw fires this session's Stop hook too, with the fork's reply as
+    # last_assistant_message: it must not replace the main reply.
+    newest = max((t["last"] for t in side), default=0)
+    by_side = newest > epoch(s["last"])
+    if last_message and any((t["turns"][-1]["reply"] or "").strip() == last_message.strip()
+                            for t in side):
+        last_message = None
+    meta, md = build(sid, s, tmux_info(pane), time.time(), last_message, background, agent, side)
+    meta["side_reply"] = by_side
+    write_atomic(STATE / f"{sid}.side.json", json.dumps(side, ensure_ascii=False))
     write_atomic(STATE / f"{sid}.md", md)
     write_atomic(STATE / f"{sid}.turns.json", json.dumps(earlier_turns(s), ensure_ascii=False))
     write_atomic(STATE / f"{sid}.page.json",
@@ -1147,6 +1242,7 @@ def state_of(meta, live=None):
     pane = live.get(meta["id"])
     return {"id": meta["id"], "unread": bool(meta.get("unread")), "open": bool(pane),
             "target": pane[1] if pane else "", "version": meta.get("ended", 0),
+            "side": bool(meta.get("side_reply")),
             **busy(meta, live)}
 
 
@@ -1354,6 +1450,7 @@ a.file { text-decoration: none; } a.file:hover { background: var(--panel); }
 .turn details[open] summary .r { display: none; }
 .turn .turn-body { padding: 6px 10px 22px; display: flex; flex-direction: column; gap: 14px; }
 .turn .markdown-body { font-size: 14.5px !important; }
+.side .turn .num { color: var(--blue); }
 .hidden-turns { margin: 6px 0 0 36px; font-size: 13px; color: var(--faint); }
 
 @media (max-width: 640px) {
@@ -1396,6 +1493,7 @@ MAIN_HTML = """<main class="page">
 <div id="notes"></div>
 <div class="thread" id="thread"></div>
 <div id="files"></div>
+<div id="side"></div>
 <div id="earlier"></div>
 </main>"""
 
@@ -1678,6 +1776,45 @@ if (PAGE && META.files.length) {
   document.getElementById('files').append(sec);
 }
 
+// Forked /btw side questions, with their conversation.
+const SIDE = J('side-data') || [];
+if (SIDE.length) {
+  const sec = el('section', 'section side');
+  const h = el('div', 'section-head');
+  h.append(el('h2', '', 'Side questions'), String(SIDE.length));
+  const ol = el('ol', 'timeline');
+  const hhmm = (t) => {
+    const d = new Date(t * 1000), time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return d.toDateString() === new Date().toDateString() ? time
+         : d.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ' ' + time;
+  };
+  let newest = null;
+  for (const t of SIDE) {
+    const li = el('li', 'turn');
+    const d = el('details');
+    const s = el('summary');
+    const n = t.turns.length;
+    s.append(el('span', 'q', oneLine(t.question)), el('span', 'r', n + (n > 1 ? ' turns' : ' turn') + ' · ' + hhmm(t.last)));
+    const body = el('div', 'turn-body');
+    d.append(s, body);
+    d.addEventListener('toggle', () => {
+      if (!d.open || body.firstChild) return;
+      for (const turn of t.turns) body.append(prompt(turn.prompt), reply(turn.reply));
+    });
+    li.append(el('span', 'num', '↳'), d);
+    ol.append(li);
+    if (!newest || t.last > newest.t.last) newest = { t, d, li };
+  }
+  sec.append(h, ol);
+  document.getElementById('side').append(sec);
+  // "New reply in a side question · Reload" lands here, on that thread.
+  if (location.hash === '#side' && newest) {
+    newest.d.open = true;
+    history.replaceState(null, '', location.pathname);
+    requestAnimationFrame(() => newest.li.scrollIntoView({ block: 'start' }));
+  }
+}
+
 if (TURNS.length) {
   const sec = el('section', 'section');
   const h = el('div', 'section-head');
@@ -1727,6 +1864,7 @@ function toast(text) {
 function show(s, note) {
   state = s;
   $('newer').classList.toggle('on', s.version > VERSION);
+  $('newer').lastChild.textContent = s.side ? 'New reply in a side question · Reload' : 'New reply · Reload';
   $('focus').lastChild.textContent = s.open ? 'Go to pane' : 'Resume session';
   $('focus').title = s.open ? 'Show the pane in tmux and raise its Konsole window'
                             : 'The session is closed: resume it in a new tmux window';
@@ -1747,7 +1885,10 @@ async function call(method, path) {
   }
 }
 const refresh = () => call('GET', '/api/state/' + ID);
-$('newer').onclick = () => location.reload();
+$('newer').onclick = () => {
+  if (state && state.side) location.hash = 'side';
+  location.reload();
+};
 $('focus').onclick = () => call('POST', '/api/focus/' + ID);
 $('read').onclick = () => call('POST', '/api/' + (state && !state.unread ? 'unread' : 'read') + '/' + ID);
 $('kill').onclick = () => {
@@ -1785,9 +1926,10 @@ def view_of(meta):
 
 
 def page_files(sid):
-    """(earlier turns, page data) the hook saved next to the markdown; None for older reports."""
+    """(earlier turns, page data, side questions) the hook saved next to the markdown; None
+    for older reports."""
     out = []
-    for name in (f"{sid}.turns.json", f"{sid}.page.json"):
+    for name in (f"{sid}.turns.json", f"{sid}.page.json", f"{sid}.side.json"):
         try:
             out.append(json.loads((STATE / name).read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -1795,7 +1937,7 @@ def page_files(sid):
     return out
 
 
-def render(meta, md, token=None, nonce=None, turns=None, page=None):
+def render(meta, md, token=None, nonce=None, turns=None, page=None, side=None):
     """A report page. With a token it is served by `claude-reports serve`: assets come from
     /assets/ and the page gets the buttons. Without, it is a standalone file:// page.
 
@@ -1826,7 +1968,7 @@ def render(meta, md, token=None, nonce=None, turns=None, page=None):
             md = md.split(f"\n{EARLIER}\n", 1)[0]  # shown from the turns instead
         body = top_html(served, meta.get("title", "Report")) + MAIN_HTML
         body += (blob("src", md) + blob("turns", turns or []) + blob("meta", view_of(meta))
-                 + blob("page", page) + blob("icons", ICONS) + blob("avatars", avatars())
+                 + blob("page", page) + blob("side-data", side or []) + blob("icons", ICONS) + blob("avatars", avatars())
                  + blob("file-links", files_view(meta, served))
                  + f'<script src="{asset("markdown/markdown-it.min.js")}"></script>'
                  f'<script{n}>{COMMON_JS}{RENDER_JS}</script>')
@@ -2201,8 +2343,8 @@ def make_handler(port, secret, touch):
                 csp = (f"default-src 'none'; script-src 'self' 'nonce-{nonce}'; "
                        f"style-src 'self' 'nonce-{nonce}'; font-src 'self'; img-src 'self' data:; "
                        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-                turns, page = page_files(sid)  # None for older reports: the markdown has it all
-                return self.send(200, render(meta, md, secret, nonce, turns, page), "text/html",
+                turns, page, side = page_files(sid)  # None for older reports: the markdown has it all
+                return self.send(200, render(meta, md, secret, nonce, turns, page, side), "text/html",
                                  [("Content-Security-Policy", csp)])
             if m := re.fullmatch(r"/f/([A-Za-z0-9-]+)", url.path):
                 return self.linked(m.group(1), parse_qs(url.query))

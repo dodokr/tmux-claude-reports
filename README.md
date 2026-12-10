@@ -219,6 +219,18 @@ The file pages need the same cookie as the reports, and "Open in nvim" the same 
 other buttons (see Safety). SVG files are sent with a sandboxing CSP, so a script inside one
 can't reach the server.
 
+## Side questions (/btw)
+
+Claude Code never saves a `/btw` answer. When you continue a `/btw` (fork it), it becomes a fork
+subagent with its own transcript, `<session>/subagents/agent-<id>.jsonl`, starting with the
+question and its answer. The report lists these forked questions under **Side questions**, newest
+first; each expands to its whole conversation, including follow-ups you typed while the fork
+worked. `/btw` questions you didn't fork, and forks Claude spawns itself (the Agent tool), aren't
+listed.
+
+A fork's reply fires the main session's Stop hook. The report then keeps the main reply, and an
+open page offers **New reply in a side question · Reload**, which reloads with that thread opened.
+
 ## AGY (Antigravity CLI)
 
 AGY (Google's Antigravity CLI) sessions get reports too: the same list, preview, page and

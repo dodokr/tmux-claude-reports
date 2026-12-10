@@ -387,6 +387,57 @@ class Build(Env):
 
 
 class Hook(Env):
+    def side(self, forked=True, follow_up_at="2026-11-20T10:30:00.000Z"):
+        """A session with a /btw question that was continued as a fork."""
+        q2 = "what is an action?"
+        main = [prompt("main question"), say("main answer"),
+                {"type": "system", "subtype": "local_command", "timestamp": "2026-11-20T10:02:00.000Z",
+                 "commandRun": {"command": "btw", "args": q2}, "content": "<local-command-stdout>forked</local-command-stdout>"}]
+        sub = self.tmp / SID / "subagents"
+        sub.mkdir(parents=True)
+        if forked:
+            fork = [rec("user", q2, "2026-11-20T10:02:00.000Z", isSidechain=True),
+                    rec("assistant", [{"type": "text", "text": "the btw answer"}], "2026-11-20T10:02:00.000Z", isSidechain=True),
+                    rec("user", [{"type": "text", "text": "<fork-boilerplate>\nrules\n</fork-boilerplate>\n\nYour directive: " + q2}],
+                        "2026-11-20T10:02:01.000Z", isSidechain=True),
+                    rec("user", "The user sent a new message while you were working:\nand deferred ones?\n\n"
+                        "This is how Claude Code surfaces messages the user sends mid-turn.", follow_up_at,
+                        isSidechain=True, isMeta=True, origin={"kind": "human"}),
+                    rec("assistant", [{"type": "text", "text": "the fork answer"}], follow_up_at, isSidechain=True)]
+            (sub / "agent-abc.jsonl").write_text("".join(json.dumps(r) + "\n" for r in fork))
+            (sub / "agent-abc.meta.json").write_text(json.dumps({"agentType": "fork", "isFork": True}))
+        # a fork Claude spawned itself: not a /btw
+        (sub / "agent-def.jsonl").write_text(json.dumps(rec("user", "do X", isSidechain=True)) + "\n")
+        (sub / "agent-def.meta.json").write_text(json.dumps({"agentType": "fork", "isFork": True}))
+        return main
+
+    def test_side_questions_show_forked_ones_with_their_conversation(self):
+        self.hook(self.side(), last_assistant_message="the fork answer")
+        side = json.loads((self.state / f"{SID}.side.json").read_text())
+        self.assertEqual([t["question"] for t in side], ["what is an action?"])
+        self.assertEqual(side[0]["turns"], [
+            {"prompt": "what is an action?", "reply": "the btw answer"},
+            {"prompt": cr.FORKED + cr.QUEUED + "and deferred ones?", "reply": "the fork answer"}])
+        # the Stop came from the fork: the main reply stays, and the page says where the reply is
+        self.assertIn("main answer", self.md())
+        self.assertNotIn("the fork answer", self.md())
+        self.assertTrue(self.meta()["side_reply"])
+        self.assertIn("what is an action? *(2 turns)*", self.md())
+        self.run_cr("delete", SID)
+        self.assertFalse((self.state / f"{SID}.side.json").exists())
+
+    def test_a_main_reply_after_the_fork_is_not_a_side_reply(self):
+        self.hook(self.side(follow_up_at="2026-11-20T09:00:00.000Z") + [prompt("next", "2026-11-20T11:00:00.000Z"),
+                                                                       say("next answer", "2026-11-20T11:01:00.000Z")],
+                  last_assistant_message="next answer")
+        self.assertFalse(self.meta()["side_reply"])
+        self.assertIn("next answer", self.md())
+
+    def test_no_side_questions_no_section(self):
+        self.hook([prompt("q"), say("a")])
+        self.assertEqual(json.loads((self.state / f"{SID}.side.json").read_text()), [])
+        self.assertNotIn("Side questions", self.md())
+
     def test_writes_report_with_tmux_info(self):
         r = self.hook([prompt("fix login"), say("Fixed.")], last_assistant_message="Fixed.")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -822,7 +873,7 @@ class Server(Env):
         status, body = self.post("read")
         self.assertEqual(status, 200)
         self.assertEqual(body["state"], {"id": SID, "unread": False, "open": False, "target": "",
-                                         "version": self.meta()["ended"], "busy": "",
+                                         "version": self.meta()["ended"], "side": False, "busy": "",
                                          "since": 0, "prompt": ""})
         self.assertFalse(self.meta()["unread"])
         self.assertTrue(self.post("unread")[1]["state"]["unread"])
