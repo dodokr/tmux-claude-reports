@@ -529,7 +529,23 @@ def active_branch(records):
         if r is None:
             break
         node = r.get("parentUuid") or r.get("logicalParentUuid")
+        if node and node not in by_id and r.get("subtype") == "compact_boundary":
+            node = compacted_tail(records, r, by_id)
     return active
+
+
+def compacted_tail(records, boundary, by_id):
+    """The message a compact boundary continues from, when its logicalParentUuid names one
+    that was never written (auto-compaction with a preserved segment does that): the
+    segment's tail, else the last message before the boundary."""
+    meta = boundary.get("compactMetadata") if isinstance(boundary.get("compactMetadata"), dict) else {}
+    seg = meta.get("preservedSegment") if isinstance(meta.get("preservedSegment"), dict) else {}
+    if seg.get("tailUuid") in by_id:
+        return seg["tailUuid"]
+    before = records[:next((i for i, r in enumerate(records) if r is boundary), 0)]
+    return next((r["uuid"] for r in reversed(before)
+                 if r.get("type") in ("user", "assistant") and not r.get("isSidechain")
+                 and isinstance(r.get("uuid"), str)), None)
 
 
 # ---------------------------------------------------------------- writing a report

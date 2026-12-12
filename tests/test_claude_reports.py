@@ -287,6 +287,23 @@ class Parse(Env):
         ]))
         self.assertEqual(s["prompts"], ["before compact", "after compact"])
 
+    def test_branch_continues_across_an_auto_compact_whose_parent_was_never_written(self):
+        """Auto-compaction can point logicalParentUuid at a message missing from the file; the
+        conversation goes on from the preserved segment's tail (or the last message before)."""
+        def rec_(uid, r, **links):
+            return {**r, "uuid": uid, **links}
+        for meta in ({"preservedSegment": {"tailUuid": "a1"}}, {}):
+            s = cr.parse(self.transcript([
+                rec_("u1", prompt("before compact"), parentUuid=None),
+                rec_("a1", say("old answer"), parentUuid="u1"),
+                {"type": "system", "subtype": "compact_boundary", "uuid": "b1", "parentUuid": None,
+                 "logicalParentUuid": "never-written", "compactMetadata": meta},
+                rec_("c1", rec("user", "summary", isCompactSummary=True), parentUuid="b1"),
+                rec_("a2", say("carries on by itself"), parentUuid="c1"),
+            ]))
+            self.assertEqual(s["prompts"], ["before compact"], meta)
+            self.assertEqual(s["final"], ["old answer", "carries on by itself"], meta)
+
     def test_interrupted(self):
         s = cr.parse(self.transcript([prompt("go"), say("Hm"),
                                       prompt("[Request interrupted by user]")]))
