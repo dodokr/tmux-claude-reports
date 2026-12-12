@@ -2002,8 +2002,18 @@ FILE_BLOCKED_DIRS = (".ssh", ".gnupg", ".password-store", ".aws", ".kube", ".doc
                      ".local/share/keyrings", ".mozilla", ".config/google-chrome", ".config/chromium",
                      ".config/BraveSoftware", ".config/gh", ".gemini/oauth_creds.json")
 FILE_BLOCKED_NAME = re.compile(
-    r"^\.env($|\.)|credential|secret|passw|^\.netrc$|^\.pgpass$|^\.git-credentials$"
-    r"|^id_[a-z0-9]+$|\.(pem|key|p12|pfx|kdbx|keystore|jks)$|^token(\.|$)", re.I)
+    r"^\.env($|\.)|^\.netrc$|^\.pgpass$|^\.git-credentials$|^\.?credentials(\.json)?$"
+    r"|^id_[a-z0-9]+$|\.(pem|key|p12|pfx|kdbx|keystore|jks)$", re.I)
+# Words that mark a credentials file when they are a word of its name (split on . _ - and
+# spaces): "secrets.yaml" or "api-token.txt" are hidden, "tokenizer.json" is not. Notes and
+# code are exempt ("secret-santa.md"). A folder is hidden only when its whole name is such a
+# word ("secrets/"), so "anjelikovia-secret-santa/" stays visible.
+FILE_BLOCKED_WORDS = {"secret", "secrets", "credential", "credentials", "token", "tokens", "oauth",
+                      "password", "passwords", "passwd", "apikey", "apikeys"}
+FILE_DOC_SUFFIXES = {".md", ".markdown", ".mdx", ".rst", ".tex", ".py", ".js", ".mjs", ".ts",
+                     ".tsx", ".jsx", ".rs", ".go", ".java", ".kt", ".c", ".h", ".cpp", ".hpp", ".cs",
+                     ".rb", ".sh", ".lua", ".html", ".css", ".ipynb", ".pdf", ".png", ".jpg", ".jpeg",
+                     ".svg", ".webp", ".gif"}
 RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
              ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp", ".ico": "image/x-icon",
              ".svg": "image/svg+xml", ".pdf": "application/pdf"}
@@ -2021,6 +2031,21 @@ def report_markdown(path):
     so a link to it may open; everything else in there (the token above all) stays hidden."""
     return (path.parent == STATE.resolve() and path.suffix == ".md"
             and re.fullmatch(r"[A-Za-z0-9-]+", path.stem) is not None)
+
+
+def blocked_name(parts, is_dir=False):
+    """True when a path (its parts below home) looks like it holds keys or passwords: the file
+    by its name, folders only by a name that is wholly such a word."""
+    *dirs, name = parts or ("",)
+    if is_dir:
+        dirs, name = [*dirs, name], ""
+    if any(FILE_BLOCKED_NAME.search(d) or d.lower().lstrip(".") in FILE_BLOCKED_WORDS for d in dirs):
+        return True
+    if FILE_BLOCKED_NAME.search(name):
+        return True
+    if Path(name).suffix.lower() in FILE_DOC_SUFFIXES:
+        return False
+    return any(w in FILE_BLOCKED_WORDS for w in re.split(r"[._\-\s]+", name.lower()))
 
 
 def linked_file(meta, raw):
@@ -2045,7 +2070,7 @@ def linked_file(meta, raw):
     rel = path.relative_to(root).as_posix()
     if (any(rel == d or rel.startswith(d + "/") for d in FILE_BLOCKED_DIRS)
             or (path.is_relative_to(STATE.resolve()) and not report_markdown(path))
-            or any(FILE_BLOCKED_NAME.search(part) for part in path.relative_to(root).parts)):
+            or blocked_name(path.relative_to(root).parts, path.is_dir())):
         return None, "this may hold keys or passwords, so it isn't shown"
     if not path.exists():
         return None, "no such file"

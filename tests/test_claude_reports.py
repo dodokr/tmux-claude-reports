@@ -909,6 +909,13 @@ class Server(Env):
         (home / ".ssh").mkdir()
         (home / ".ssh/id_ed25519").write_text("PRIVATE KEY")
         (home / "notes/.env").write_text("API=SECRET")
+        (home / "notes/secrets.yaml").write_text("SECRET")
+        (home / "notes/api-token.json").write_text("SECRET")
+        (home / "secrets").mkdir()
+        (home / "secrets/db.md").write_text("SECRET")
+        (home / "my-secret-santa").mkdir()
+        (home / "my-secret-santa/README.md").write_text("# Santa")
+        (home / "my-secret-santa/app.json").write_text("{}")
         (self.tmp / "outside.txt").write_text("OUTSIDE")
         (home / "notes/out").symlink_to(self.tmp / "outside.txt")
         self.serve_from(home)
@@ -945,7 +952,12 @@ class Server(Env):
             self.assertIn("script-src 'self' 'nonce-", headers["Content-Security-Policy"])
         self.assertIn('"kind": "code"', self.view("~/notes/b.py")[2])
         self.assertIn('"kind": "dir"', self.view("~/notes")[2])
+        for path in ("~/my-secret-santa/README.md", "~/my-secret-santa/app.json", "~/my-secret-santa"):
+            self.assertNotIn("keys or passwords", self.view(path)[2], path)
         for path, why in (("~/.ssh/id_ed25519", "keys or passwords"), ("~/notes/.env", "keys or passwords"),
+                          ("~/notes/secrets.yaml", "keys or passwords"),
+                          ("~/notes/api-token.json", "keys or passwords"),
+                          ("~/secrets/db.md", "keys or passwords"),
                           (str(self.tmp / "outside.txt"), "only files in your home"),
                           ("~/notes/out", "only files in your home"),
                           (str(self.state / "token"), "only files in your home"),

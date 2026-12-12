@@ -211,8 +211,12 @@ What can be shown is limited, because a transcript can contain any link:
 - only files under your home folder, after resolving symlinks;
 - never `~/.ssh`, `~/.gnupg`, `~/.password-store`, `~/.aws`, `~/.kube`, `~/.docker`, browser
   profiles, keyrings, `~/.config/gh`, or the reports folder (it holds the token);
-- never a path with a part named like `.env*`, `*credential*`, `*secret*`, `*passw*`, `id_*`,
-  `*.pem`, `*.key`, `*.p12`, `*.kdbx`, `.netrc`, `.git-credentials` or `token`;
+- never files named like `.env*`, `id_*`, `*.pem`, `*.key`, `*.p12`, `*.kdbx`, `.netrc`,
+  `.git-credentials` or `credentials.json`, nor anything inside such a folder;
+- never a file with `secret`, `token`, `credential`, `password`, `oauth` or `apikey` (or a
+  plural) as a word of its name (`secrets.yaml`, `api-token.json`), except notes and code
+  (`secret-santa.md`, `tokenizer.py`); a folder is hidden only when its whole name is such a
+  word (`secrets/`), so `anjelikovia-secret-santa/` is shown;
 - text files up to 2 MB; binary files are refused.
 
 The file pages need the same cookie as the reports, and "Open in nvim" the same checks as the
